@@ -457,15 +457,42 @@ fn classify_settled_row(
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     // No scope or length mask: a scope-mismatched or oversized receipt must yield
-    // its fields for the Unverified classification, not a projection error.
+    // its fields for the Unverified classification, not a projection error. The
+    // receipt_id comes back as raw bytes so a non-UTF-8 BLOB tamper classifies
+    // Unverified instead of erroring the page.
     let stored = conn
         .query_row(
             "SELECT receipt_id, reservation_id, scope, charged_tokens, settled_at
              FROM budget_settlement_outbox WHERE reservation_id = ?1",
             params![reservation_id as i64],
-            receipt,
+            |r| {
+                // receipt_id arrives as TEXT normally and as a BLOB only under
+                // tampering; read the dynamic value so either classifies instead
+                // of erroring the page.
+                let receipt_id = match r.get::<_, rusqlite::types::Value>(0)? {
+                    rusqlite::types::Value::Text(text) => text.into_bytes(),
+                    rusqlite::types::Value::Blob(bytes) => bytes,
+                    _ => Vec::new(),
+                };
+                Ok((
+                    receipt_id,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            },
         )
-        .optional()?;
+        .optional()?
+        .map(
+            |(receipt_id, reservation_id, scope, charged_tokens, settled_at)| SettlementReceipt {
+                receipt_id: String::from_utf8_lossy(&receipt_id).into_owned(),
+                reservation_id: reservation_id as u64,
+                scope,
+                charged_tokens: charged_tokens as u64,
+                settled_at,
+            },
+        );
     let observed = read_observation(conn, execution_id, reservation_id, scope)
         .ok()
         .flatten();
@@ -513,12 +540,14 @@ fn checked_terminal_receipt(
             params![id as i64, scope],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
+    // No scope or length masks: a scope-mismatched or oversized receipt must
+    // yield its fields for the caller's classification, not a NULL-projection
+    // error. The exact 64-hex identity bound is enforced in Rust below.
     let stored = conn
         .query_row(
-            "SELECT CASE WHEN length(CAST(receipt_id AS BLOB)) = 64 THEN receipt_id END,
-                reservation_id, CASE WHEN scope = ?2 THEN ?2 END, charged_tokens, settled_at
-         FROM budget_settlement_outbox WHERE reservation_id = ?1",
-            params![id as i64, scope],
+            "SELECT receipt_id, reservation_id, scope, charged_tokens, settled_at
+             FROM budget_settlement_outbox WHERE reservation_id = ?1",
+            params![id as i64],
             receipt,
         )
         .optional()?;
@@ -531,6 +560,7 @@ fn checked_terminal_receipt(
         (1, Some(receipt))
             if charge == Some(actual)
                 && actual >= 0
+                && receipt.receipt_id.len() == 64
                 && receipt.charged_tokens == actual as u64
                 && receipt.scope == scope
                 && receipt.reservation_id == id
