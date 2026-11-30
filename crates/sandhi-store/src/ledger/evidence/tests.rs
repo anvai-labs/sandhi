@@ -1664,28 +1664,13 @@ fn recovery_classifies_a_settled_row_without_observation_terminal() {
 
 #[test]
 fn recovery_rejects_damaged_bindings_observations_and_receipts_without_writes() {
+    // Fail-closed damage: binding loss, invalid flags, and observation corruption.
+    // These error recovery (and settlement) without writing anything.
     for fault in [
         "DELETE FROM budget_reservation",
         "PRAGMA foreign_keys = OFF; DELETE FROM budget_execution_intent",
-        // Deleting the terminal observation of a SETTLED row no longer errors
-        // recovery (ADR-0048 convergence isolation: the receipt + reservation
-        // pair carries the settlement evidence) — covered explicitly by
-        // recovery_classifies_a_settled_row_without_observation_terminal below.
-        "DELETE FROM budget_settlement_outbox",
-        "UPDATE budget_terminal_observation SET usage_json = '{}'",
-        "UPDATE budget_terminal_observation SET frozen_charge = 43",
         "UPDATE budget_reservation SET settled = 0",
         "UPDATE budget_reservation SET settled = 2",
-        "UPDATE budget_reservation SET actual = 43",
-        // A timestamp-only settled_at disagreement is ADR-0048 convergence
-        // drift, not damage: recovery classifies it SettledReceiptUnverified
-        // (covered by aged_release_converges_around_a_poisoned_settled_row)
-        // instead of holding readiness down forever.
-        "UPDATE budget_settlement_outbox SET scope = 'other'",
-        "UPDATE budget_settlement_outbox SET charged_tokens = 43",
-        "UPDATE budget_settlement_outbox SET receipt_id = 'invalid'",
-        "UPDATE budget_settlement_outbox SET receipt_id = printf('%20000s', 'x')",
-        "UPDATE budget_settlement_outbox SET scope = printf('%20000s', 'x')",
     ] {
         let mut ledger = SqliteLedger::open(":memory:").unwrap();
         let intent = tracked(&mut ledger);
@@ -1710,6 +1695,78 @@ fn recovery_rejects_damaged_bindings_observations_and_receipts_without_writes() 
         );
         assert_eq!(ledger.conn.total_changes(), before, "{fault}");
     }
+    // A settled reservation carries no liability (ADR-0048 convergence
+    // isolation): when its stored receipt fails re-verification — scope or
+    // charged-token drift, missing or unidentifiable receipt, an observation
+    // charge contradicting the receipt, a drifted settled_at, or a rewritten
+    // actual — the row classifies the operator-visible SettledReceiptUnverified
+    // anomaly instead of holding readiness down. This is availability, not
+    // amnesty: settlement itself stays refused on every one of these rows, and
+    // unsettled-hold contradictions remain fail-closed in the list above.
+    // Production shapes observed on the ds3 whole-store migration.
+    for fault in [
+        "DELETE FROM budget_settlement_outbox",
+        "UPDATE budget_terminal_observation SET frozen_charge = 43",
+        "UPDATE budget_reservation SET actual = 43",
+        "UPDATE budget_settlement_outbox SET scope = 'other'",
+        "UPDATE budget_settlement_outbox SET charged_tokens = 43",
+        "UPDATE budget_settlement_outbox SET receipt_id = 'invalid'",
+        "UPDATE budget_settlement_outbox SET receipt_id = printf('%20000s', 'x')",
+        "UPDATE budget_settlement_outbox SET scope = printf('%20000s', 'x')",
+        "UPDATE budget_reservation SET settled_at = 0",
+    ] {
+        let mut ledger = SqliteLedger::open(":memory:").unwrap();
+        let intent = tracked(&mut ledger);
+        ledger
+            .record_terminal_durable("team", &intent.execution_id, &observed_usage(), 10_000)
+            .unwrap();
+        ledger
+            .settle_terminal_durable("team", &intent.execution_id)
+            .unwrap();
+        ledger.conn.execute_batch(fault).unwrap();
+        let before = ledger.conn.total_changes();
+        let page = ledger.recovery_page_durable("team", None, 1).unwrap();
+        assert!(
+            matches!(
+                page.entries[0].state,
+                RecoveryState::SettledReceiptUnverified
+            ),
+            "{fault}"
+        );
+        assert_eq!(ledger.conn.total_changes(), before, "{fault}");
+        assert!(
+            ledger
+                .settle_terminal_durable("team", &intent.execution_id)
+                .is_err(),
+            "{fault}"
+        );
+        assert_eq!(ledger.conn.total_changes(), before, "{fault}");
+    }
+
+    // Corrupting the observation of a settled row with an intact receipt does
+    // not block readiness either: the receipt + reservation pair carries the
+    // settlement evidence, the charge is unavailable (never contradicted), and
+    // settlement stays refused.
+    {
+        let mut ledger = SqliteLedger::open(":memory:").unwrap();
+        let intent = tracked(&mut ledger);
+        ledger
+            .record_terminal_durable("team", &intent.execution_id, &observed_usage(), 10_000)
+            .unwrap();
+        ledger
+            .settle_terminal_durable("team", &intent.execution_id)
+            .unwrap();
+        ledger
+            .conn
+            .execute_batch("UPDATE budget_terminal_observation SET usage_json = '{}'")
+            .unwrap();
+        let page = ledger.recovery_page_durable("team", None, 1).unwrap();
+        assert!(matches!(page.entries[0].state, RecoveryState::Settled(_)));
+        assert!(ledger
+            .settle_terminal_durable("team", &intent.execution_id)
+            .is_err());
+    }
+
     // Malformed identity allocation is bounded before decoding.
     for invalid in ["g".repeat(64), "x".repeat(20000)] {
         let mut ledger = SqliteLedger::open(":memory:").unwrap();
