@@ -439,63 +439,93 @@ fn terminal_charge(
     .map_err(|_| EvidenceError::CorruptObservation)
 }
 
-/// How a settled reservation's stored receipt stands against the reservation,
-/// checked independently of the terminal-observation charge (ADR-0048
-/// convergence isolation). A settled pair whose receipt fully agrees carries
-/// complete settlement evidence on its own; the caller still refuses it when an
-/// observation-derived charge PRESENTLY contradicts the receipt — convergence is
-/// for unavailable evidence, never against contradicted evidence.
-enum SettledReceiptStanding {
-    /// Fully consistent — including the settlement timestamp. A failed
-    /// `checked_terminal_receipt` against this shape means only the
-    /// observation-derived charge cross-check was unavailable or mismatched.
-    Verified(SettlementReceipt),
-    /// Structurally sound (scope, charged tokens, reservation id, receipt
-    /// identity) but the settlement timestamp drifts — the store-migration shape.
-    TimestampDrift,
-    /// Contradicts the reservation: damage, not drift — fail closed.
-    Unsound,
-}
-
-fn settled_receipt_standing(
+/// Classify one already-settled reservation from the receipt + reservation pair
+/// alone (ADR-0048 convergence isolation): `Settled` when the stored receipt fully
+/// agrees with the reservation and no observation charge contradicts it, otherwise
+/// the operator-visible `SettledReceiptUnverified` anomaly. Damaged observations
+/// and back-leg/context drift never fail the page for a settled artifact —
+/// settlement itself runs the full machinery and stays refused on such rows.
+fn classify_settled_row(
     conn: &Connection,
     scope: &str,
-    id: u64,
-) -> Result<SettledReceiptStanding, EvidenceError> {
-    let (scope_matches, settled, actual, settled_at): (bool, i64, i64, Option<i64>) = conn
-        .query_row(
-            "SELECT (scope = ?2), settled, actual, settled_at \
-             FROM budget_reservation WHERE id = ?1",
-            params![id as i64, scope],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )?;
-    if !scope_matches || settled != 1 {
-        return Ok(SettledReceiptStanding::Unsound);
-    }
+    execution_id: &str,
+    reservation_id: u64,
+) -> Result<RecoveryEntry, EvidenceError> {
+    let (actual, settled_at): (i64, Option<i64>) = conn.query_row(
+        "SELECT actual, settled_at FROM budget_reservation WHERE id = ?1",
+        [reservation_id as i64],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    // No scope or length mask: a scope-mismatched or oversized receipt must yield
+    // its fields for the Unverified classification, not a projection error. The
+    // receipt_id comes back as raw bytes so a non-UTF-8 BLOB tamper classifies
+    // Unverified instead of erroring the page.
     let stored = conn
         .query_row(
-            "SELECT CASE WHEN length(CAST(receipt_id AS BLOB)) = 64 THEN receipt_id END,
-                reservation_id, CASE WHEN scope = ?2 THEN ?2 END, charged_tokens, settled_at
-         FROM budget_settlement_outbox WHERE reservation_id = ?1",
-            params![id as i64, scope],
-            receipt,
+            "SELECT receipt_id, reservation_id, scope, charged_tokens, settled_at
+             FROM budget_settlement_outbox WHERE reservation_id = ?1",
+            params![reservation_id as i64],
+            |r| {
+                // receipt_id arrives as TEXT normally and as a BLOB only under
+                // tampering; read the dynamic value so either classifies instead
+                // of erroring the page.
+                let receipt_id = match r.get::<_, rusqlite::types::Value>(0)? {
+                    rusqlite::types::Value::Text(text) => text.into_bytes(),
+                    rusqlite::types::Value::Blob(bytes) => bytes,
+                    _ => Vec::new(),
+                };
+                Ok((
+                    receipt_id,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            },
         )
-        .optional()?;
-    let Some(receipt) = stored else {
-        return Ok(SettledReceiptStanding::Unsound);
+        .optional()?
+        .map(
+            |(receipt_id, reservation_id, scope, charged_tokens, settled_at)| SettlementReceipt {
+                receipt_id: String::from_utf8_lossy(&receipt_id).into_owned(),
+                reservation_id: reservation_id as u64,
+                scope,
+                charged_tokens: charged_tokens as u64,
+                settled_at,
+            },
+        );
+    let observed = read_observation(conn, execution_id, reservation_id, scope)
+        .ok()
+        .flatten();
+    let charge = match observed.as_ref() {
+        // An unreadable or unresolved observation cannot contradict the receipt —
+        // it is unavailable evidence, classified below rather than failing the page.
+        Some(o) => terminal_charge(conn, o).ok(),
+        None => None,
     };
-    if !(receipt.charged_tokens == actual as u64
-        && receipt.scope == scope
-        && receipt.reservation_id == id
-        && validate_execution_id(&receipt.receipt_id).is_ok())
-    {
-        return Ok(SettledReceiptStanding::Unsound);
-    }
-    if Some(receipt.settled_at) == settled_at {
-        Ok(SettledReceiptStanding::Verified(receipt))
+    let verified = stored.as_ref().is_some_and(|r| {
+        r.receipt_id.len() == 64
+            && validate_execution_id(&r.receipt_id).is_ok()
+            && r.scope == scope
+            && r.reservation_id == reservation_id
+            && r.charged_tokens == actual as u64
+            && Some(r.settled_at) == settled_at
+            && charge.is_none_or(|charge| charge == actual)
+    });
+    let state = if let (true, Some(receipt)) = (verified, stored) {
+        RecoveryState::Settled(receipt)
     } else {
-        Ok(SettledReceiptStanding::TimestampDrift)
-    }
+        tracing::warn!(
+            scope = %scope,
+            reservation_id,
+            "settled receipt failed re-verification; classified terminal anomaly"
+        );
+        RecoveryState::SettledReceiptUnverified
+    };
+    Ok(RecoveryEntry {
+        execution_id: execution_id.to_string(),
+        reservation_id,
+        state,
+    })
 }
 
 fn checked_terminal_receipt(
@@ -510,12 +540,14 @@ fn checked_terminal_receipt(
             params![id as i64, scope],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
+    // No scope or length masks: a scope-mismatched or oversized receipt must
+    // yield its fields for the caller's classification, not a NULL-projection
+    // error. The exact 64-hex identity bound is enforced in Rust below.
     let stored = conn
         .query_row(
-            "SELECT CASE WHEN length(CAST(receipt_id AS BLOB)) = 64 THEN receipt_id END,
-                reservation_id, CASE WHEN scope = ?2 THEN ?2 END, charged_tokens, settled_at
-         FROM budget_settlement_outbox WHERE reservation_id = ?1",
-            params![id as i64, scope],
+            "SELECT receipt_id, reservation_id, scope, charged_tokens, settled_at
+             FROM budget_settlement_outbox WHERE reservation_id = ?1",
+            params![id as i64],
             receipt,
         )
         .optional()?;
@@ -528,6 +560,7 @@ fn checked_terminal_receipt(
         (1, Some(receipt))
             if charge == Some(actual)
                 && actual >= 0
+                && receipt.receipt_id.len() == 64
                 && receipt.charged_tokens == actual as u64
                 && receipt.scope == scope
                 && receipt.reservation_id == id
@@ -839,6 +872,34 @@ impl SqliteLedger {
                 });
                 continue;
             }
+            // A settled reservation carries no liability: classify it terminal from
+            // the receipt + reservation pair alone, BEFORE the fence/paired/
+            // attempt machinery — that machinery authorizes live dispatch and
+            // settlement, and migrated drift in a back leg or context (ds3
+            // reservation 5: back-leg scope vs upstream:zai context) must not fail
+            // the whole scope page for an already-settled artifact. This is
+            // availability, not amnesty: settlement itself stays strict
+            // (settle_terminal runs the full machinery and refuses drifted rows),
+            // and every unsettled-hold contradiction remains fail-closed below.
+            let (settled, actual, has_receipt): (i64, i64, bool) = tx.query_row(
+                "SELECT r.settled, r.actual, \
+                        EXISTS(SELECT 1 FROM budget_settlement_outbox \
+                               WHERE reservation_id = r.id) \
+                 FROM budget_reservation r WHERE r.id = ?1",
+                [reservation_id as i64],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            // Closed-before-dispatch rows carry actual = 0 and no receipt: their
+            // classification (and damage detection) rides the fence machinery below.
+            if settled == 1 && (has_receipt || actual > 0) {
+                entries.push(classify_settled_row(
+                    &tx,
+                    scope,
+                    &execution_id,
+                    reservation_id,
+                )?);
+                continue;
+            }
             let fence = dispatch::checked_fence(&tx, scope, &execution_id, reservation_id)?;
             let immediate_state = match &fence {
                 Some(dispatch::Fence::Prepared) => Some(RecoveryState::Prepared),
@@ -869,49 +930,9 @@ impl SqliteLedger {
                     .map(|o| terminal_charge(&tx, o))
                     .transpose()?
             };
-            // ADR-0048 convergence isolation: a settled reservation whose stored
-            // receipt disagrees with it ONLY in the settlement timestamp (drift,
-            // e.g. across a store migration) is terminal-by-anomaly — the liability
-            // is gone and the inconsistency is operator-visible instead of holding
-            // /readyz down forever. Every other disagreement (scope, charged
-            // tokens, receipt identity, invalid flags) stays fail-closed damage.
-            let settled: i64 = tx.query_row(
-                "SELECT settled FROM budget_reservation WHERE id = ?1",
-                [reservation_id as i64],
-                |r| r.get(0),
-            )?;
-            let mut timestamp_drift = false;
-            let receipt = match checked_terminal_receipt(&tx, scope, reservation_id, charge) {
-                Ok(receipt) => receipt,
-                Err(EvidenceError::InconsistentSettlement) if settled == 1 => {
-                    match settled_receipt_standing(&tx, scope, reservation_id)? {
-                        // The receipt + reservation pair is complete settlement
-                        // evidence on its own — but only when nothing contradicts
-                        // it: an observation-derived charge that MISMATCHES the
-                        // stored receipt is present tampered evidence and stays
-                        // fail-closed; convergence is for the missing-observation
-                        // case (charge unavailable), never against contradicted
-                        // evidence.
-                        SettledReceiptStanding::Verified(receipt) if charge.is_none() => {
-                            Some(receipt)
-                        }
-                        SettledReceiptStanding::Verified(_) => {
-                            return Err(EvidenceError::InconsistentSettlement);
-                        }
-                        SettledReceiptStanding::TimestampDrift => {
-                            timestamp_drift = true;
-                            None
-                        }
-                        SettledReceiptStanding::Unsound => {
-                            return Err(EvidenceError::InconsistentSettlement);
-                        }
-                    }
-                }
-                Err(error) => return Err(error),
-            };
+            let receipt = checked_terminal_receipt(&tx, scope, reservation_id, charge)?;
             let state = match (receipt, observed, charge) {
                 (Some(receipt), _, _) => RecoveryState::Settled(receipt),
-                (None, _, _) if timestamp_drift => RecoveryState::SettledReceiptUnverified,
                 (None, None, _) if fence.is_some() => RecoveryState::MayHaveDispatched,
                 (None, None, _) => RecoveryState::MissingObservation,
                 (None, Some(_), None) => RecoveryState::UnresolvedObservation(
