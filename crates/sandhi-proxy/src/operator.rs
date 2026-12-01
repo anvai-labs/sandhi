@@ -2718,26 +2718,68 @@ pub(crate) async fn config_apply(
             continue;
         }
         for &pct in b.alert_thresholds.iter().flatten() {
-            match apply_one_alert(&state, &b.scope, pct, &None, getenv) {
-                Ok(Some(rec)) => alerts_created.push(alert_rule_response(&rec)),
-                Ok(None) => alerts_skipped.push(json!({ "scope": b.scope, "threshold_pct": pct })),
-                Err(error) => {
-                    tracing::error!(%error, "config alert apply failed");
-                    failures.push(error.failure(&b.scope, pct));
+            // apply_one_alert blocks on the alert store (PG backend): off the worker.
+            let state_for_alert = state.clone();
+            let scope_for_alert = b.scope.clone();
+            match tokio::task::spawn_blocking(move || {
+                apply_one_alert(&state_for_alert, &scope_for_alert, pct, &None, getenv)
+            })
+            .await
+            {
+                Ok(result) => match result {
+                    Ok(Some(rec)) => alerts_created.push(alert_rule_response(&rec)),
+                    Ok(None) => {
+                        alerts_skipped.push(json!({ "scope": b.scope, "threshold_pct": pct }))
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "config alert apply failed");
+                        failures.push(error.failure(&b.scope, pct));
+                    }
+                },
+                Err(join_error) => {
+                    tracing::error!(%join_error, "config alert apply task failed");
+                    failures.push(
+                        AlertApplyError::Store("alert apply task failed".to_string())
+                            .failure(&b.scope, pct),
+                    );
                 }
             }
         }
     }
 
     for a in &cfg.alerts {
-        match apply_one_alert(&state, &a.scope, a.threshold_pct, &a.webhook_env, getenv) {
-            Ok(Some(rec)) => alerts_created.push(alert_rule_response(&rec)),
-            Ok(None) => {
-                alerts_skipped.push(json!({ "scope": a.scope, "threshold_pct": a.threshold_pct }))
-            }
-            Err(error) => {
-                tracing::error!(%error, "config alert apply failed");
-                failures.push(error.failure(&a.scope, a.threshold_pct));
+        // apply_one_alert blocks on the alert store (PG backend): off the worker.
+        let state_for_alert = state.clone();
+        let scope_for_alert = a.scope.clone();
+        let webhook_env = a.webhook_env.clone();
+        let threshold_pct = a.threshold_pct;
+        match tokio::task::spawn_blocking(move || {
+            apply_one_alert(
+                &state_for_alert,
+                &scope_for_alert,
+                threshold_pct,
+                &webhook_env,
+                getenv,
+            )
+        })
+        .await
+        {
+            Ok(result) => match result {
+                Ok(Some(rec)) => alerts_created.push(alert_rule_response(&rec)),
+                Ok(None) => alerts_skipped.push(json!({
+                    "scope": a.scope, "threshold_pct": a.threshold_pct
+                })),
+                Err(error) => {
+                    tracing::error!(%error, "config alert apply failed");
+                    failures.push(error.failure(&a.scope, a.threshold_pct));
+                }
+            },
+            Err(join_error) => {
+                tracing::error!(%join_error, "config alert apply task failed");
+                failures.push(
+                    AlertApplyError::Store("alert apply task failed".to_string())
+                        .failure(&a.scope, a.threshold_pct),
+                );
             }
         }
     }
@@ -2836,23 +2878,47 @@ pub(crate) async fn config_apply(
             max_tokens: p.defaults.max_tokens,
             updated_at: now_rfc3339(),
         };
-        match store.profile_for_group(&p.group) {
-            Ok(Some(ref existing)) if crate::config::profile_matches(existing, p) => {
+        // Blocking profile store (PG backend): lookup + upsert off the worker.
+        let store_for_lookup = store.clone();
+        let group_for_lookup = p.group.clone();
+        let lookup = tokio::task::spawn_blocking(move || {
+            store_for_lookup.profile_for_group(&group_for_lookup)
+        })
+        .await;
+        match lookup {
+            Ok(Ok(Some(ref existing))) if crate::config::profile_matches(existing, p) => {
                 profiles_skipped.push(json!({ "group": p.group }));
                 continue;
             }
-            Ok(_) => {}
-            Err(error) => {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
                 tracing::error!(%error, "config profile lookup failed");
                 failures.push(json!({"component": "profile", "group": p.group,
                     "error": "profile lookup unavailable; not applied"}));
                 continue;
             }
+            Err(join_error) => {
+                tracing::error!(%join_error, "config profile lookup task failed");
+                failures.push(json!({"component": "profile", "group": p.group,
+                    "error": "profile lookup unavailable; not applied"}));
+                continue;
+            }
         }
-        match store.upsert_profile(&record) {
-            Ok(()) => profiles_applied.push(json!({ "group": p.group, "mode": record.mode })),
-            Err(error) => {
+        let store_for_upsert = store.clone();
+        let record_for_upsert = record.clone();
+        let upsert = tokio::task::spawn_blocking(move || {
+            store_for_upsert.upsert_profile(&record_for_upsert)
+        })
+        .await;
+        match upsert {
+            Ok(Ok(())) => profiles_applied.push(json!({ "group": p.group, "mode": record.mode })),
+            Ok(Err(error)) => {
                 tracing::error!(%error, "config profile apply failed");
+                failures.push(json!({"component": "profile", "group": p.group,
+                    "error": "profile commit failed"}));
+            }
+            Err(join_error) => {
+                tracing::error!(%join_error, "config profile apply task failed");
                 failures.push(json!({"component": "profile", "group": p.group,
                     "error": "profile commit failed"}));
             }
