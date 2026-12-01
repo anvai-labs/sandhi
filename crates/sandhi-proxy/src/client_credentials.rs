@@ -273,20 +273,33 @@ pub(crate) async fn client_token(
     };
     // The upstream credential must resolve, exactly as /admin/keys/share requires.
     let upstream = entry.upstream_ref.clone();
+    // Blocking vault read (PG backend block_on): off the async worker.
+    let vault_active = match state.vault.as_ref() {
+        Some(vault) => {
+            let vault = vault.clone();
+            let upstream_for_vault = upstream.clone();
+            tokio::task::spawn_blocking(move || {
+                vault
+                    .list()
+                    .ok()
+                    .map(|list| {
+                        list.iter().any(|e| {
+                            e.status == "active" && e.credential_id() == upstream_for_vault
+                        })
+                    })
+                    .unwrap_or(false)
+            })
+            .await
+            .unwrap_or(false)
+        }
+        None => false,
+    };
     let upstream_known = state
         .providers
         .lock()
         .expect("providers poisoned")
         .contains_key(&upstream)
-        || state
-            .vault
-            .as_ref()
-            .and_then(|v| v.list().ok())
-            .map(|list| {
-                list.iter()
-                    .any(|e| e.status == "active" && e.credential_id() == upstream)
-            })
-            .unwrap_or(false);
+        || vault_active;
     if !upstream_known {
         return err(
             StatusCode::BAD_REQUEST,
@@ -329,12 +342,19 @@ pub(crate) async fn client_token(
         expires_at: Some(expires_at),
         rate_limit_per_min: entry.rate_limit_per_min,
     };
-    let minted = match vkeys.mint(mint_req) {
-        Ok(m) => m,
-        Err(e) => {
+    // Blocking vkey mint (PG backend block_on): off the async worker.
+    let minted = match tokio::task::spawn_blocking(move || vkeys.mint(mint_req)).await {
+        Ok(Ok(m)) => m,
+        Ok(Err(e)) => {
             return err(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &format!("mint failed: {e}"),
+            )
+        }
+        Err(e) => {
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("mint task failed: {e}"),
             )
         }
     };
