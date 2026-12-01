@@ -1093,19 +1093,28 @@ pub(crate) async fn share_key(
         .expect("providers poisoned")
         .contains_key(&upstream);
     let logical = crate::routing::active(&state, &upstream).await;
-    if !registered
-        && !logical
-        && state
-            .vault
-            .as_ref()
-            .and_then(|v| v.list().ok())
-            .map(|list| {
-                !list
-                    .iter()
-                    .any(|e| e.status == "active" && e.credential_id() == upstream)
+    // Blocking vault read (PG backend): off the async worker.
+    let vault_active = match state.vault.as_ref() {
+        Some(vault) => {
+            let vault = vault.clone();
+            let upstream_for_vault = upstream.clone();
+            tokio::task::spawn_blocking(move || {
+                vault
+                    .list()
+                    .ok()
+                    .map(|list| {
+                        list.iter().any(|e| {
+                            e.status == "active" && e.credential_id() == upstream_for_vault
+                        })
+                    })
+                    .unwrap_or(false)
             })
-            .unwrap_or(true)
-    {
+            .await
+            .unwrap_or(false)
+        }
+        None => false,
+    };
+    if !registered && !logical && !vault_active {
         return err(
             StatusCode::BAD_REQUEST,
             &format!("unknown upstream '{upstream}': add it to the vault first (POST /admin/keys)"),
@@ -2028,10 +2037,14 @@ pub(crate) async fn list_alerts(
             "alert store not configured (set SANDHI_STORE)",
         );
     };
-    let records = match params.get("scope") {
+    // Blocking alert-store reads (PG backend block_on): off the async worker.
+    let scope_for_list = params.get("scope").cloned();
+    let records = tokio::task::spawn_blocking(move || match scope_for_list.as_deref() {
         Some(scope) => store.list_by_scope(scope).unwrap_or_default(),
         None => store.list().unwrap_or_default(),
-    };
+    })
+    .await
+    .unwrap_or_default();
     Json(json!({ "alerts": records.iter().map(alert_rule_response).collect::<Vec<_>>() }))
         .into_response()
 }
@@ -2066,10 +2079,29 @@ pub(crate) async fn create_alert(
             .map(AlertChannel::parse)
             .unwrap_or(AlertChannel::Log)
     };
-    match create_alert_for_scope(&state, &req.scope, req.threshold_pct, channel) {
-        Ok(rec) => (StatusCode::CREATED, Json(alert_rule_response(&rec))).into_response(),
-        Err(error) => {
+    // Blocking alert-store create (PG backend block_on): off the async worker.
+    let state_for_alert = state.clone();
+    let scope_for_alert = req.scope.clone();
+    match tokio::task::spawn_blocking(move || {
+        create_alert_for_scope(
+            &state_for_alert,
+            &scope_for_alert,
+            req.threshold_pct,
+            channel,
+        )
+    })
+    .await
+    {
+        Ok(Ok(rec)) => (StatusCode::CREATED, Json(alert_rule_response(&rec))).into_response(),
+        Ok(Err(error)) => {
             tracing::error!(%error, "alert commit failed");
+            err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "alert commit failed or store not configured",
+            )
+        }
+        Err(error) => {
+            tracing::error!(%error, "alert commit task failed");
             err(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "alert commit failed or store not configured",
@@ -2097,13 +2129,23 @@ pub(crate) async fn ack_alert(
             "alert store not configured",
         );
     };
-    match store.ack(&id) {
-        Ok(acked) => Json(json!({ "acked": acked })).into_response(),
-        Err(e) => err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("ack failed: {e}"),
-        ),
-    }
+    // Blocking alert-store ack (PG backend block_on): off the async worker.
+    let acked = match tokio::task::spawn_blocking(move || store.ack(&id)).await {
+        Ok(Ok(acked)) => acked,
+        Ok(Err(e)) => {
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("ack failed: {e}"),
+            )
+        }
+        Err(e) => {
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("ack task failed: {e}"),
+            )
+        }
+    };
+    Json(json!({ "acked": acked })).into_response()
 }
 
 /// `DELETE /admin/alerts/{id}` — delete an alert rule.
@@ -2125,7 +2167,12 @@ pub(crate) async fn delete_alert(
             "alert store not configured",
         );
     };
-    let deleted = store.delete(&id).unwrap_or(false);
+    // Blocking alert-store delete (PG backend block_on): off the async worker.
+    let id_for_delete = id.clone();
+    let deleted = tokio::task::spawn_blocking(move || store.delete(&id_for_delete))
+        .await
+        .map(|stored| stored.unwrap_or(false))
+        .unwrap_or(false);
     if deleted {
         if let Some(registry) = &state.alerts {
             if let Ok(mut reg) = registry.lock() {
@@ -2304,14 +2351,38 @@ pub(crate) async fn config_preview(
         Err(response) => return response,
     };
 
-    let existing_vault: Vec<Value> = state
-        .vault
-        .as_ref()
-        .and_then(|v| v.list().ok())
-        .unwrap_or_default()
-        .iter()
-        .map(|e| Value::String(e.credential_id()))
-        .collect();
+    // Blocking operator-store reads (PG backend block_on): one spawn_blocking
+    // snapshot for vault/alerts/vkeys/profiles instead of five worker panics.
+    let state_snapshot = state.clone();
+    let (existing_vault, existing_alerts, existing_vkeys, existing_profiles) =
+        tokio::task::spawn_blocking(move || {
+            let vault: Vec<Value> = state_snapshot
+                .vault
+                .as_ref()
+                .and_then(|v| v.list().ok())
+                .unwrap_or_default()
+                .iter()
+                .map(|e| Value::String(e.credential_id()))
+                .collect();
+            let alerts = state_snapshot
+                .alert_store
+                .as_ref()
+                .and_then(|s| s.list().ok())
+                .unwrap_or_default();
+            let vkeys = state_snapshot
+                .vkeys
+                .as_ref()
+                .and_then(|s| s.list().ok())
+                .unwrap_or_default();
+            let profiles = state_snapshot
+                .profiles
+                .as_ref()
+                .and_then(|s| s.list_profiles().ok())
+                .unwrap_or_default();
+            (vault, alerts, vkeys, profiles)
+        })
+        .await
+        .unwrap_or_default();
     let existing_budgets: std::collections::HashSet<String> = state
         .budgets
         .lock()
@@ -2319,21 +2390,6 @@ pub(crate) async fn config_preview(
         .keys()
         .cloned()
         .collect();
-    let existing_alerts = state
-        .alert_store
-        .as_ref()
-        .and_then(|s| s.list().ok())
-        .unwrap_or_default();
-    let existing_vkeys = state
-        .vkeys
-        .as_ref()
-        .and_then(|s| s.list().ok())
-        .unwrap_or_default();
-    let existing_profiles = state
-        .profiles
-        .as_ref()
-        .and_then(|s| s.list_profiles().ok())
-        .unwrap_or_default();
 
     let providers_plan: Vec<Value> = cfg
         .providers
@@ -2693,14 +2749,23 @@ pub(crate) async fn config_apply(
             failures.push(json!({"component":"vkey","upstream":v.upstream,"error":"backend dependency failed; no key minted"}));
             continue;
         }
-        let existing = match state.vkeys.as_ref().map(|s| s.list()).transpose() {
-            Ok(Some(records)) => records,
+        // Blocking vkey inventory read (PG backend block_on): off the async worker.
+        let state_for_vkeys = state.clone();
+        let v_for_existing = v.clone();
+        let existing = match tokio::task::spawn_blocking(move || {
+            state_for_vkeys.vkeys.as_ref().map(|s| s.list()).transpose()
+        })
+        .await
+        {
+            Ok(Ok(Some(records))) => records,
             result => {
                 if let Err(error) = result {
                     tracing::error!(%error, "config vkey lookup failed");
                 }
-                failures.push(json!({"component": "vkey", "upstream": v.upstream,
-                    "error": "virtual key inventory unavailable; no key minted"}));
+                failures.push(
+                    json!({"component": "vkey", "upstream": v_for_existing.upstream,
+                    "error": "virtual key inventory unavailable; no key minted"}),
+                );
                 continue;
             }
         };
