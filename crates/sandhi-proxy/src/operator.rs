@@ -1122,12 +1122,19 @@ pub(crate) async fn share_key(
         expires_at: req.expires_at.clone(),
         rate_limit_per_min: req.rate_limit_per_min,
     };
-    let minted = match vkeys.mint(mint_req) {
-        Ok(m) => m,
-        Err(e) => {
+    // The durable vkey store blocks (PG backend block_on): never on the async worker.
+    let minted = match tokio::task::spawn_blocking(move || vkeys.mint(mint_req)).await {
+        Ok(Ok(m)) => m,
+        Ok(Err(e)) => {
             return err(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &format!("mint failed: {e}"),
+            )
+        }
+        Err(e) => {
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("mint task failed: {e}"),
             )
         }
     };
@@ -1174,7 +1181,9 @@ pub(crate) async fn list_virtual_keys(
             "virtual-key store not configured",
         );
     };
-    let records = vkeys.list().unwrap_or_default();
+    let records = tokio::task::spawn_blocking(move || vkeys.list().unwrap_or_default())
+        .await
+        .unwrap_or_default();
     Json(json!({ "virtual_keys": records.iter().map(vkey_record_response).collect::<Vec<_>>() }))
         .into_response()
 }
@@ -1198,9 +1207,16 @@ pub(crate) async fn revoke_virtual_key(
             "virtual-key store not configured",
         );
     };
-    // Revoke in the durable store + drop the live entry (by hash, if present).
-    let record = vkeys.find_by_id(&id).ok().flatten();
-    let revoked = vkeys.revoke(&id).unwrap_or(false);
+    // Revoke in the durable store (blocking PG backend: spawn_blocking) + drop the
+    // live entry (by hash, if present).
+    let (record, revoked) = tokio::task::spawn_blocking(move || {
+        (
+            vkeys.find_by_id(&id).ok().flatten(),
+            vkeys.revoke(&id).unwrap_or(false),
+        )
+    })
+    .await
+    .unwrap_or((None, false));
     if let Some(rec) = record {
         state.keys.revoke(&rec.secret_hash);
     }
@@ -1236,15 +1252,26 @@ pub(crate) async fn mint_profile_token(
             "profile tokens require a nonempty subject and group",
         );
     }
-    let token = match store.mint_profile_token(req.subject.trim(), req.group.trim()) {
-        Ok(t) => t,
-        Err(e) => {
-            return err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("profile-token mint failed: {e}"),
-            )
-        }
-    };
+    // Blocking profile store (PG backend block_on): off the async worker.
+    let subject = req.subject.trim().to_string();
+    let group = req.group.trim().to_string();
+    let token =
+        match tokio::task::spawn_blocking(move || store.mint_profile_token(&subject, &group)).await
+        {
+            Ok(Ok(t)) => t,
+            Ok(Err(e)) => {
+                return err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("profile-token mint failed: {e}"),
+                )
+            }
+            Err(e) => {
+                return err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("profile-token mint task failed: {e}"),
+                )
+            }
+        };
     Json(json!({
         "token": token,   // shown exactly once
         "subject": req.subject,
@@ -1274,15 +1301,25 @@ pub(crate) async fn revoke_profile_tokens(
             "profile store not configured (set SANDHI_STORE)",
         );
     };
-    let revoked = match store.revoke_profile_tokens(&req.subject, &req.group) {
-        Ok(n) => n,
-        Err(e) => {
-            return err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("profile-token revoke failed: {e}"),
-            )
-        }
-    };
+    let (subject, group) = (req.subject.clone(), req.group.clone());
+    let revoked =
+        match tokio::task::spawn_blocking(move || store.revoke_profile_tokens(&subject, &group))
+            .await
+        {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => {
+                return err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("profile-token revoke failed: {e}"),
+                )
+            }
+            Err(e) => {
+                return err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("profile-token revoke task failed: {e}"),
+                )
+            }
+        };
     // Lifecycle note: revocation stops FUTURE profile downloads only — virtual keys already
     // minted by those downloads stay active and must be revoked via the /admin/vkeys surface
     // (profiles.rs module docs carry the full two-step offboarding contract).
