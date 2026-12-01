@@ -186,7 +186,6 @@ async fn mint_profile_virtual_key(
                 &format!("mint failed: {e}"),
             )
         })?;
-    // (single map_err chain; the previous duplicate removed)
     // Rehydrate the live key store keyed by the hash (the plaintext is never a lookup key),
     // exactly as the admin mint path does.
     let live_key = VirtualKey {
