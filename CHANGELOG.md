@@ -17,6 +17,25 @@ the source version. See
 [RELEASING.md](RELEASING.md). PyPI/npm use trusted publishing; crates reuse the existing token.
 A partly published release remains incomplete even when some artifacts are available.
 
+## [0.27.1] — Source candidate, 2026-12-01
+
+### Fixed
+
+- Omit unset tool `strict`/`description` instead of serializing JSON nulls on all five typed
+  wires (openai-chat-completions, openai-responses, cohere, anthropic, ollama): the `json!`
+  macro bypassed `ToolDefinitionV1`'s own `skip_serializing_if`, and strict OpenAI-compatible
+  servers (lmstudio) rejected the null `strict` with a 400 schema error (#536).
+- Owner stream timeouts are framed safely; blocking operator-store calls run off the async
+  workers (#537, #545).
+- Aged-liability sweep and recovery converge around poisoned settled rows; settled rows are
+  classified terminal before the dispatch machinery so receipts survive stale settlement
+  state (#540, #544).
+
+### Changed
+
+- One `pub(crate) insert_optional` helper replaces five per-wire copies (pure refactor,
+  behavior pinned by the #536 wire tests) (#538).
+
 ## [0.27.0] — Source candidate, 2026-11-26
 
 - **Whole-store Postgres backend (ADR-0049)**: `SANDHI_STORE_DSN` selects ONE PostgreSQL

@@ -62,6 +62,12 @@ pub enum RecoveryState {
     /// the row stops counting against readiness. The stored evidence is intact;
     /// no zero-usage receipt exists and none may be inferred from this state.
     ReleasedAfterRetention,
+    /// Terminal (ADR-0048 convergence isolation): the reservation settled, but its
+    /// stored receipt could not be re-verified against it (e.g. a store migration
+    /// left the receipt's settled_at inconsistent with the reservation). The
+    /// liability is gone — settled rows never gate readiness — and the inconsistency
+    /// is retained for operator inspection instead of blocking recovery forever.
+    SettledReceiptUnverified,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -433,6 +439,95 @@ fn terminal_charge(
     .map_err(|_| EvidenceError::CorruptObservation)
 }
 
+/// Classify one already-settled reservation from the receipt + reservation pair
+/// alone (ADR-0048 convergence isolation): `Settled` when the stored receipt fully
+/// agrees with the reservation and no observation charge contradicts it, otherwise
+/// the operator-visible `SettledReceiptUnverified` anomaly. Damaged observations
+/// and back-leg/context drift never fail the page for a settled artifact —
+/// settlement itself runs the full machinery and stays refused on such rows.
+fn classify_settled_row(
+    conn: &Connection,
+    scope: &str,
+    execution_id: &str,
+    reservation_id: u64,
+) -> Result<RecoveryEntry, EvidenceError> {
+    let (actual, settled_at): (i64, Option<i64>) = conn.query_row(
+        "SELECT actual, settled_at FROM budget_reservation WHERE id = ?1",
+        [reservation_id as i64],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    // No scope or length mask: a scope-mismatched or oversized receipt must yield
+    // its fields for the Unverified classification, not a projection error. The
+    // receipt_id comes back as raw bytes so a non-UTF-8 BLOB tamper classifies
+    // Unverified instead of erroring the page.
+    let stored = conn
+        .query_row(
+            "SELECT receipt_id, reservation_id, scope, charged_tokens, settled_at
+             FROM budget_settlement_outbox WHERE reservation_id = ?1",
+            params![reservation_id as i64],
+            |r| {
+                // receipt_id arrives as TEXT normally and as a BLOB only under
+                // tampering; read the dynamic value so either classifies instead
+                // of erroring the page.
+                let receipt_id = match r.get::<_, rusqlite::types::Value>(0)? {
+                    rusqlite::types::Value::Text(text) => text.into_bytes(),
+                    rusqlite::types::Value::Blob(bytes) => bytes,
+                    _ => Vec::new(),
+                };
+                Ok((
+                    receipt_id,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            },
+        )
+        .optional()?
+        .map(
+            |(receipt_id, reservation_id, scope, charged_tokens, settled_at)| SettlementReceipt {
+                receipt_id: String::from_utf8_lossy(&receipt_id).into_owned(),
+                reservation_id: reservation_id as u64,
+                scope,
+                charged_tokens: charged_tokens as u64,
+                settled_at,
+            },
+        );
+    let observed = read_observation(conn, execution_id, reservation_id, scope)
+        .ok()
+        .flatten();
+    let charge = match observed.as_ref() {
+        // An unreadable or unresolved observation cannot contradict the receipt —
+        // it is unavailable evidence, classified below rather than failing the page.
+        Some(o) => terminal_charge(conn, o).ok(),
+        None => None,
+    };
+    let verified = stored.as_ref().is_some_and(|r| {
+        r.receipt_id.len() == 64
+            && validate_execution_id(&r.receipt_id).is_ok()
+            && r.scope == scope
+            && r.reservation_id == reservation_id
+            && r.charged_tokens == actual as u64
+            && Some(r.settled_at) == settled_at
+            && charge.is_none_or(|charge| charge == actual)
+    });
+    let state = if let (true, Some(receipt)) = (verified, stored) {
+        RecoveryState::Settled(receipt)
+    } else {
+        tracing::warn!(
+            scope = %scope,
+            reservation_id,
+            "settled receipt failed re-verification; classified terminal anomaly"
+        );
+        RecoveryState::SettledReceiptUnverified
+    };
+    Ok(RecoveryEntry {
+        execution_id: execution_id.to_string(),
+        reservation_id,
+        state,
+    })
+}
+
 fn checked_terminal_receipt(
     conn: &Connection,
     scope: &str,
@@ -445,12 +540,14 @@ fn checked_terminal_receipt(
             params![id as i64, scope],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
+    // No scope or length masks: a scope-mismatched or oversized receipt must
+    // yield its fields for the caller's classification, not a NULL-projection
+    // error. The exact 64-hex identity bound is enforced in Rust below.
     let stored = conn
         .query_row(
-            "SELECT CASE WHEN length(CAST(receipt_id AS BLOB)) = 64 THEN receipt_id END,
-                reservation_id, CASE WHEN scope = ?2 THEN ?2 END, charged_tokens, settled_at
-         FROM budget_settlement_outbox WHERE reservation_id = ?1",
-            params![id as i64, scope],
+            "SELECT receipt_id, reservation_id, scope, charged_tokens, settled_at
+             FROM budget_settlement_outbox WHERE reservation_id = ?1",
+            params![id as i64],
             receipt,
         )
         .optional()?;
@@ -463,6 +560,7 @@ fn checked_terminal_receipt(
         (1, Some(receipt))
             if charge == Some(actual)
                 && actual >= 0
+                && receipt.receipt_id.len() == 64
                 && receipt.charged_tokens == actual as u64
                 && receipt.scope == scope
                 && receipt.reservation_id == id
@@ -774,6 +872,34 @@ impl SqliteLedger {
                 });
                 continue;
             }
+            // A settled reservation carries no liability: classify it terminal from
+            // the receipt + reservation pair alone, BEFORE the fence/paired/
+            // attempt machinery — that machinery authorizes live dispatch and
+            // settlement, and migrated drift in a back leg or context (ds3
+            // reservation 5: back-leg scope vs upstream:zai context) must not fail
+            // the whole scope page for an already-settled artifact. This is
+            // availability, not amnesty: settlement itself stays strict
+            // (settle_terminal runs the full machinery and refuses drifted rows),
+            // and every unsettled-hold contradiction remains fail-closed below.
+            let (settled, actual, has_receipt): (i64, i64, bool) = tx.query_row(
+                "SELECT r.settled, r.actual, \
+                        EXISTS(SELECT 1 FROM budget_settlement_outbox \
+                               WHERE reservation_id = r.id) \
+                 FROM budget_reservation r WHERE r.id = ?1",
+                [reservation_id as i64],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            // Closed-before-dispatch rows carry actual = 0 and no receipt: their
+            // classification (and damage detection) rides the fence machinery below.
+            if settled == 1 && (has_receipt || actual > 0) {
+                entries.push(classify_settled_row(
+                    &tx,
+                    scope,
+                    &execution_id,
+                    reservation_id,
+                )?);
+                continue;
+            }
             let fence = dispatch::checked_fence(&tx, scope, &execution_id, reservation_id)?;
             let immediate_state = match &fence {
                 Some(dispatch::Fence::Prepared) => Some(RecoveryState::Prepared),
@@ -860,7 +986,7 @@ impl SqliteLedger {
             // Immediate: classification reads the post-commit state of any
             // concurrently settling transaction instead of racing a stale
             // WAL snapshot into a SQLITE_BUSY_SNAPSHOT error.
-            let tx = self
+            let mut tx = self
                 .conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             // Converge residuals from releases that shipped before the paired
@@ -895,6 +1021,7 @@ impl SqliteLedger {
                      FROM budget_execution_intent i
                      JOIN budget_reservation r ON r.id = i.reservation_id
                      WHERE i.liability_released_at IS NULL AND i.created_at <= ?1
+                       AND r.settled = 0
                        AND i.reservation_id > ?2
                      ORDER BY i.reservation_id LIMIT 200",
                 )?;
@@ -914,69 +1041,36 @@ impl SqliteLedger {
             let candidate_count = candidates.len();
             for (execution_id, reservation_id, scope) in candidates {
                 after_id = after_id.max(reservation_id);
-                validate_execution_id(&execution_id)
-                    .map_err(|_| EvidenceError::CorruptObservation)?;
-                validate_scope(&scope)?;
-                let reservation_id = reservation_id as u64;
-                // Same classification as `recovery_page_durable`, evaluated inside
-                // this transaction: the stamp and the release commit together or
-                // not at all, and anything terminal or settleable is skipped.
-                let fence = dispatch::checked_fence(&tx, &scope, &execution_id, reservation_id)?;
-                // Closed-before-dispatch is already terminal; a Prepared intent is
-                // stampable — at retention age nothing is mid-flight anymore.
-                if matches!(&fence, Some(dispatch::Fence::Closed(_))) {
-                    continue;
+                // One savepoint per candidate: the stamp and the release commit
+                // together or not at all, and a poisoned row rolls back alone — one
+                // inconsistent record can never block the release of another aged
+                // liability (the sweep converges around it, retaining it in place).
+                let mut sp = tx.savepoint()?;
+                match Self::stamp_if_liable(
+                    &sp,
+                    released_at,
+                    &execution_id,
+                    reservation_id as u64,
+                    &scope,
+                ) {
+                    Ok(stamped) => {
+                        // Savepoint drop rolls back by default; commit the
+                        // stamp+release explicitly, rollback the poisoned row.
+                        sp.commit()?;
+                        released += stamped as usize;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            execution_id = %execution_id,
+                            "aged liability release skipped; row retained in place"
+                        );
+                        // A failed rollback would leave partial writes inside the
+                        // page transaction; abort the whole page (the dropped
+                        // transaction rolls back) rather than commit a half-stamp.
+                        sp.rollback()?;
+                    }
                 }
-                let observed = read_observation(&tx, &execution_id, reservation_id, &scope)?;
-                let unresolved_reason = observed
-                    .as_ref()
-                    .map(|o| terminal_unresolved_reason(&tx, o))
-                    .transpose()?
-                    .flatten();
-                let charge = if unresolved_reason.is_some() {
-                    None
-                } else {
-                    observed
-                        .as_ref()
-                        .map(|o| terminal_charge(&tx, o))
-                        .transpose()?
-                };
-                let receipt = checked_terminal_receipt(&tx, &scope, reservation_id, charge)?;
-                let stampable = match (receipt, observed, charge) {
-                    // Final usage exists: recovery settles it, never the release.
-                    (_, Some(_), Some(_)) | (Some(_), _, _) => false,
-                    // Dispatched or observed without final usage: the incident class.
-                    (None, _, _) => true,
-                };
-                if !stampable {
-                    continue;
-                }
-                tx.execute(
-                    "UPDATE budget_execution_intent SET liability_released_at = ?1
-                     WHERE execution_id = ?2 AND liability_released_at IS NULL",
-                    params![released_at, execution_id],
-                )?;
-                let changed = tx.execute(
-                    "UPDATE budget_reservation SET actual = 0, settled = 1, settled_at = ?1
-                     WHERE id = ?2 AND settled = 0",
-                    params![released_at, reservation_id as i64],
-                )?;
-                if changed != 1 {
-                    return Err(EvidenceError::CorruptObservation);
-                }
-                // The paired back leg rides the primary's settle on the normal
-                // path (paired::settle); a policy release must close it the same
-                // way or its upstream hold stays unsettled forever. Same
-                // zero-charge release semantics; an already-settled or absent
-                // back leg is left untouched.
-                tx.execute(
-                    "UPDATE budget_reservation SET actual = 0, settled = 1, settled_at = ?1
-                     WHERE id = (SELECT reservation_id FROM budget_execution_back_leg
-                                 WHERE execution_id = ?2)
-                       AND settled = 0",
-                    params![released_at, execution_id],
-                )?;
-                released += 1;
             }
             let full_page = candidate_count == 200;
             tx.commit()?;
@@ -984,6 +1078,78 @@ impl SqliteLedger {
                 return Ok(released);
             }
         }
+    }
+
+    /// Classify one aged candidate and, when it is the unresolved-liability incident
+    /// class, stamp the release and settle it uncharged in place. Returns whether the
+    /// row was released; every other state (terminal, settleable, already stamped)
+    /// leaves the row untouched for recovery or a later sweep. Same classification as
+    /// `recovery_page_durable`, evaluated inside the caller's transaction/savepoint.
+    fn stamp_if_liable(
+        conn: &rusqlite::Connection,
+        released_at: i64,
+        execution_id: &str,
+        reservation_id: u64,
+        scope: &str,
+    ) -> Result<bool, EvidenceError> {
+        validate_execution_id(execution_id).map_err(|_| EvidenceError::CorruptObservation)?;
+        validate_scope(scope)?;
+        let fence = dispatch::checked_fence(conn, scope, execution_id, reservation_id)?;
+        // Closed-before-dispatch is already terminal; a Prepared intent is
+        // stampable — at retention age nothing is mid-flight anymore.
+        if matches!(&fence, Some(dispatch::Fence::Closed(_))) {
+            return Ok(false);
+        }
+        let observed = read_observation(conn, execution_id, reservation_id, scope)?;
+        let unresolved_reason = observed
+            .as_ref()
+            .map(|o| terminal_unresolved_reason(conn, o))
+            .transpose()?
+            .flatten();
+        let charge = if unresolved_reason.is_some() {
+            None
+        } else {
+            observed
+                .as_ref()
+                .map(|o| terminal_charge(conn, o))
+                .transpose()?
+        };
+        let receipt = checked_terminal_receipt(conn, scope, reservation_id, charge)?;
+        let stampable = match (receipt, observed, charge) {
+            // Final usage exists: recovery settles it, never the release.
+            (_, Some(_), Some(_)) | (Some(_), _, _) => false,
+            // Dispatched or observed without final usage: the incident class.
+            (None, _, _) => true,
+        };
+        if !stampable {
+            return Ok(false);
+        }
+        conn.execute(
+            "UPDATE budget_execution_intent SET liability_released_at = ?1
+             WHERE execution_id = ?2 AND liability_released_at IS NULL",
+            params![released_at, execution_id],
+        )?;
+        let changed = conn.execute(
+            "UPDATE budget_reservation SET actual = 0, settled = 1, settled_at = ?1
+             WHERE id = ?2 AND settled = 0",
+            params![released_at, reservation_id as i64],
+        )?;
+        if changed != 1 {
+            return Err(EvidenceError::CorruptObservation);
+        }
+        // The paired back leg rides the primary's settle on the normal
+        // path (paired::settle); a policy release must close it the same
+        // way or its upstream hold stays unsettled forever. Same
+        // zero-charge release semantics; an already-settled or absent
+        // back leg is left untouched.
+        conn.execute(
+            "UPDATE budget_reservation SET actual = 0, settled = 1, settled_at = ?1
+             WHERE id = (SELECT reservation_id FROM budget_execution_back_leg
+                         WHERE execution_id = ?2)
+               AND settled = 0",
+            params![released_at, execution_id],
+        )?;
+        Ok(true)
     }
 
     /// Settle a tracked execution using its immutable stored charge. Only final

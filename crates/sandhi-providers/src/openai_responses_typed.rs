@@ -1,5 +1,6 @@
 //! Typed codec for the OpenAI Responses item/event protocol.
 
+use crate::insert_optional;
 use crate::typed::{provider_request_observed, ChatEventStream, ChatProvider};
 use crate::{
     parse_openai_responses_usage, ByteStream, OpenAiResponsesProfile, ParsedUsage, Provider,
@@ -150,6 +151,9 @@ impl ChatProvider for TypedOpenAiResponses {
         self.stream_inner(request, headers, Some(context)).await
     }
     fn qualified_buffered_without_raw(&self) -> bool {
+        self.is_codex_subscription()
+    }
+    fn is_codex_subscription(&self) -> bool {
         self.profile == OpenAiResponsesProfile::ChatGptCodex
     }
     fn execution_request(&self, request: &ChatRequestV1) -> Result<Value, ProviderError> {
@@ -312,11 +316,16 @@ pub(crate) fn encode_responses_request_base(
                     .tools
                     .iter()
                     .map(|tool| {
-                        json!({
-                            "type":"function", "name":tool.name,
-                            "description":tool.description, "parameters":tool.parameters,
-                            "strict":tool.strict,
-                        })
+                        // Map-built so optional fields are OMITTED when unset;
+                        // json! serializes Option::None as an unconditional
+                        // null, which strict servers reject with a 400.
+                        let mut function = Map::new();
+                        function.insert("type".into(), Value::String("function".into()));
+                        function.insert("name".into(), Value::String(tool.name.clone()));
+                        insert_optional(&mut function, "description", tool.description.clone());
+                        function.insert("parameters".into(), tool.parameters.clone());
+                        insert_optional(&mut function, "strict", tool.strict);
+                        Value::Object(function)
                     })
                     .collect(),
             ),
@@ -566,16 +575,6 @@ fn responses_text_format(format: &Value) -> Value {
         })
     } else {
         format.clone()
-    }
-}
-
-fn insert_optional<T: serde::Serialize>(
-    body: &mut Map<String, Value>,
-    key: &str,
-    value: Option<T>,
-) {
-    if let Some(value) = value.and_then(|value| serde_json::to_value(value).ok()) {
-        body.insert(key.into(), value);
     }
 }
 
@@ -1617,6 +1616,33 @@ mod tests {
             "tools":[{"name":"weather","parameters":{"type":"object"}}],
             "tool_choice":{"name":"weather"}
         })).unwrap()
+    }
+
+    #[test]
+    fn unset_tool_strict_and_description_are_omitted_not_null() {
+        // Unset optionals are OMITTED on the Responses wire too: json!-built
+        // nulls are rejected by strict servers and violate the struct contract.
+        let body = encode_responses_request(&request()).unwrap();
+        let function = &body["tools"][0];
+        assert_eq!(function["name"], "weather");
+        assert!(
+            function.get("strict").is_none(),
+            "strict must be absent when unset, got {:?}",
+            function.get("strict")
+        );
+        assert!(
+            function.get("description").is_none(),
+            "description must be absent when unset, got {:?}",
+            function.get("description")
+        );
+    }
+
+    #[test]
+    fn set_tool_strict_encodes_as_boolean_responses_wire() {
+        let mut req = request();
+        req.tools[0].strict = Some(false);
+        let body = encode_responses_request(&req).unwrap();
+        assert_eq!(body["tools"][0]["strict"], false);
     }
 
     #[test]

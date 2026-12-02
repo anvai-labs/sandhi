@@ -34,6 +34,27 @@ use sandhi_core::VirtualKey;
 use crate::access::err;
 use crate::ProxyState;
 
+/// Blocking vault read (PG backend block_on): does the vault hold an active
+/// credential for this upstream? Always off the async worker.
+async fn vault_has_active_credential(state: &ProxyState, upstream: &str) -> bool {
+    let Some(vault) = state.vault.clone() else {
+        return false;
+    };
+    let upstream = upstream.to_string();
+    tokio::task::spawn_blocking(move || {
+        vault
+            .list()
+            .ok()
+            .map(|list| {
+                list.iter()
+                    .any(|e| e.status == "active" && e.credential_id() == upstream)
+            })
+            .unwrap_or(false)
+    })
+    .await
+    .unwrap_or(false)
+}
+
 pub(crate) async fn profile(State(state): State<Arc<ProxyState>>, headers: HeaderMap) -> Response {
     let presented = match bearer_token(&headers) {
         Some(t) => t,
@@ -49,11 +70,30 @@ pub(crate) async fn profile(State(state): State<Arc<ProxyState>>, headers: Heade
     // Tokens mode: SHA-256 the presented `skp_` token and look it up (active rows only).
     // OIDC mode (later): validate the presented subject token against the issuer here and
     // derive the same (subject, group); nothing downstream changes.
-    let Some((subject, group)) = store.lookup_active_profile_token(&presented).ok().flatten()
-    else {
+    // Blocking profile store (PG backend block_on): off the async worker.
+    let lookup_store = store.clone();
+    let lookup = tokio::task::spawn_blocking(move || {
+        lookup_store
+            .lookup_active_profile_token(&presented)
+            .ok()
+            .flatten()
+            .ok_or(())
+    })
+    .await;
+    let Ok(Ok((subject, group))) = lookup else {
         return err(StatusCode::UNAUTHORIZED, "invalid profile token");
     };
-    let Some(record) = store.profile_for_group(&group).ok().flatten() else {
+    let profile_store = store.clone();
+    let group_for_lookup = group.clone();
+    let lookup_profile = tokio::task::spawn_blocking(move || {
+        profile_store
+            .profile_for_group(&group_for_lookup)
+            .ok()
+            .flatten()
+            .ok_or(())
+    })
+    .await;
+    let Ok(Ok(record)) = lookup_profile else {
         return err(
             StatusCode::NOT_FOUND,
             &format!("no profile configured for group '{group}'"),
@@ -113,15 +153,7 @@ async fn mint_profile_virtual_key(
         .lock()
         .expect("providers poisoned")
         .contains_key(upstream)
-        || state
-            .vault
-            .as_ref()
-            .and_then(|v| v.list().ok())
-            .map(|list| {
-                list.iter()
-                    .any(|e| e.status == "active" && e.credential_id() == upstream)
-            })
-            .unwrap_or(false);
+        || vault_has_active_credential(state, upstream).await;
     let logical = crate::routing::active(state, upstream).await;
     if !upstream_resolvable && !logical {
         return Err(err(
@@ -129,17 +161,25 @@ async fn mint_profile_virtual_key(
             &format!("profile upstream '{upstream}' is not available on this gateway"),
         ));
     }
-    let minted = vkeys
-        .mint(sandhi_store::MintRequest {
-            subject_id: Some(subject.to_string()),
-            group_id: Some(group.to_string()),
-            upstream_ref: upstream.to_string(),
-            models: record.models.clone(),
-            budget_scope: None,
-            model_budget_scope: None,
-            expires_at: None,
-            rate_limit_per_min: None,
-        })
+    // Blocking vkey mint (PG backend block_on): off the async worker.
+    let mint_req = sandhi_store::MintRequest {
+        subject_id: Some(subject.to_string()),
+        group_id: Some(group.to_string()),
+        upstream_ref: upstream.to_string(),
+        models: record.models.clone(),
+        budget_scope: None,
+        model_budget_scope: None,
+        expires_at: None,
+        rate_limit_per_min: None,
+    };
+    let minted = tokio::task::spawn_blocking(move || vkeys.mint(mint_req))
+        .await
+        .map_err(|e| {
+            err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("profile virtual-key mint task failed: {e}"),
+            )
+        })?
         .map_err(|e| {
             err(
                 StatusCode::INTERNAL_SERVER_ERROR,
