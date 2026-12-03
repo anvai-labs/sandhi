@@ -88,6 +88,11 @@ struct Recovery {
     retained_after: Option<u64>,
     complete: bool,
     unresolved: usize,
+    /// The LAST COMPLETED full inventory pass ended with nothing unresolved.
+    /// Stays true while the next pass walks (readiness must not flap because a
+    /// pass is merely in flight); flips false when a pass fails or counts a
+    /// fresh unresolved row.
+    converged: bool,
 }
 pub(crate) struct Buffered {
     native_references: Arc<dyn DynReferenceStore>,
@@ -104,7 +109,7 @@ pub(crate) fn recovery_degraded(state: &ProxyState) -> bool {
     let Ok(cursor) = owner.recovery.try_lock() else {
         return true;
     };
-    !cursor.complete || cursor.unresolved != 0 || owner.jobs.retained() != 0
+    !cursor.converged || cursor.unresolved != 0 || owner.jobs.retained() != 0
 }
 
 pub(crate) fn reference_authority(
@@ -539,7 +544,16 @@ pub(crate) async fn handle(
 /// One bounded recovery slice. Only canonical ready records can settle; no inference
 /// or usage-event replay. Dropping this waiter does not cancel the blocking work.
 pub async fn recover(state: Arc<ProxyState>) -> Result<usize, &'static str> {
-    recover_inner(state, false).await
+    let state_for_err = state.clone();
+    recover_inner(state, false).await.inspect_err(|_| {
+        // A failed pass cannot vouch for the inventory: drop the previous
+        // pass's converged verdict until a pass completes again.
+        if let Some(owner) = state_for_err.buffered_accounting.get() {
+            if let Ok(mut cursor) = owner.recovery.try_lock() {
+                cursor.converged = false;
+            }
+        }
+    })
 }
 
 /// Final bounded inventory after all admitted operations drain. A partial sweep,
@@ -585,6 +599,8 @@ async fn recover_inner(state: Arc<ProxyState>, shutdown: bool) -> Result<usize, 
         }
         if cursor.current.is_none() && cursor.scopes.is_none() {
             cursor.unresolved = 0;
+            // A fresh full pass starts: the previous pass's verdict stays valid
+            // until this one finishes and re-derives it.
         }
         cursor.complete = false;
         let started = std::time::Instant::now();
@@ -641,6 +657,7 @@ async fn recover_inner(state: Arc<ProxyState>, shutdown: bool) -> Result<usize, 
             settled += result;
             if cursor.current.is_none() && cursor.scopes.is_none() {
                 cursor.complete = true;
+                cursor.converged = cursor.unresolved == 0;
                 break;
             }
         }
