@@ -1570,6 +1570,38 @@ mod drain_contract_tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // Deliberately hold the ledger like the sweep does.
+    async fn readiness_holds_across_routine_ledger_contention() {
+        // The 60 s maintenance sweep holds the ledger mutex; a 1 s recovery tick
+        // that collides with it is DEFERRED (see serving.rs), not a failed pass.
+        // The last completed pass's verdict must survive it, or a quiet edge
+        // reads 503 for a pass-length burst every minute.
+        let (state, _sink, _directory) = state();
+        settlement::buffered::enable(&state, settlement::buffered::Config::default()).unwrap();
+        settlement::buffered::recover(state.clone()).await.unwrap();
+        let app = build_app(state.clone());
+        let response = app
+            .clone()
+            .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let sweep_holds_the_ledger = state.ledger.lock().unwrap();
+        assert_eq!(
+            settlement::buffered::recover(state.clone()).await,
+            Err("ledger_busy_contention")
+        );
+        drop(sweep_holds_the_ledger);
+
+        let response = app
+            .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn aged_unresolved_liability_release_restores_readiness() {
         // ADR-0048: a durable intent admitted before the retention cutoff with no
         // final evidence holds readiness down forever. The maintenance sweep

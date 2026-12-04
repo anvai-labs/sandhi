@@ -80,6 +80,15 @@ pub(crate) struct Accounting {
     pub cache_read_weight_bp: u32,
     pub attempts: super::attempts::Observer,
 }
+/// How long a converged verdict stays valid without another pass completing.
+///
+/// The 60 s maintenance sweep holds the ledger mutex for its whole walk, and a
+/// 1 s recovery tick colliding with it is routine (deferred, not failed). A
+/// verdict must ride that out, plus the pass duration that follows. Three
+/// sweep periods is generous for both; a ledger that stays busy longer than
+/// this is an outage, not contention, and readiness must say so.
+const RECOVERY_VERDICT_STALE_AFTER: Duration = Duration::from_secs(180);
+
 #[derive(Default)]
 struct Recovery {
     scopes: Option<ScopeCursor>,
@@ -88,11 +97,14 @@ struct Recovery {
     retained_after: Option<u64>,
     complete: bool,
     unresolved: usize,
-    /// The LAST COMPLETED full inventory pass ended with nothing unresolved.
-    /// Stays true while the next pass walks (readiness must not flap because a
-    /// pass is merely in flight); flips false when a pass fails or counts a
-    /// fresh unresolved row.
-    converged: bool,
+    /// The instant the LAST COMPLETED full inventory pass ended with nothing
+    /// unresolved. Stays set while the next pass walks (readiness must not
+    /// flap because a pass is merely in flight) and across a tick deferred by
+    /// routine ledger contention. Cleared when a pass FAILS; re-derived (set or
+    /// cleared) when a pass completes, counting the unresolved rows it saw;
+    /// and expires under `RECOVERY_VERDICT_STALE_AFTER` so a stuck ledger
+    /// cannot vouch forever.
+    converged: Option<std::time::Instant>,
 }
 pub(crate) struct Buffered {
     native_references: Arc<dyn DynReferenceStore>,
@@ -109,7 +121,14 @@ pub(crate) fn recovery_degraded(state: &ProxyState) -> bool {
     let Ok(cursor) = owner.recovery.try_lock() else {
         return true;
     };
-    !cursor.converged || cursor.unresolved != 0 || owner.jobs.retained() != 0
+    // The verdict of the last COMPLETED pass, not `complete`: a pass in flight
+    // must not flap readiness. It must also be fresh — no pass completing for
+    // RECOVERY_VERDICT_STALE_AFTER means the ledger is stuck, not busy.
+    cursor
+        .converged
+        .is_none_or(|earned| earned.elapsed() >= RECOVERY_VERDICT_STALE_AFTER)
+        || cursor.unresolved != 0
+        || owner.jobs.retained() != 0
 }
 
 pub(crate) fn reference_authority(
@@ -545,12 +564,19 @@ pub(crate) async fn handle(
 /// or usage-event replay. Dropping this waiter does not cancel the blocking work.
 pub async fn recover(state: Arc<ProxyState>) -> Result<usize, &'static str> {
     let state_for_err = state.clone();
-    recover_inner(state, false).await.inspect_err(|_| {
+    recover_inner(state, false).await.inspect_err(|reason| {
         // A failed pass cannot vouch for the inventory: drop the previous
-        // pass's converged verdict until a pass completes again.
+        // pass's converged verdict until a pass completes again. Routine
+        // ledger contention is NOT a failed pass — the tick loop already
+        // classifies it as deferred (see serving.rs) — so the verdict
+        // survives it; RECOVERY_VERDICT_STALE_AFTER bounds how long a ledger
+        // that never frees up can keep vouching.
+        if *reason == "ledger_busy_contention" {
+            return;
+        }
         if let Some(owner) = state_for_err.buffered_accounting.get() {
             if let Ok(mut cursor) = owner.recovery.try_lock() {
-                cursor.converged = false;
+                cursor.converged = None;
             }
         }
     })
@@ -657,7 +683,8 @@ async fn recover_inner(state: Arc<ProxyState>, shutdown: bool) -> Result<usize, 
             settled += result;
             if cursor.current.is_none() && cursor.scopes.is_none() {
                 cursor.complete = true;
-                cursor.converged = cursor.unresolved == 0;
+                // The pass's own verdict: the unresolved count it accumulated.
+                cursor.converged = (cursor.unresolved == 0).then(std::time::Instant::now);
                 break;
             }
         }
@@ -665,4 +692,107 @@ async fn recover_inner(state: Arc<ProxyState>, shutdown: bool) -> Result<usize, 
     })
     .await
     .map_err(|_| "accounting worker interrupted")?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ProxyLedger;
+    use sandhi_core::{InMemorySink, KeyStore};
+    use std::collections::HashMap;
+
+    fn state() -> (Arc<ProxyState>, tempfile::TempDir) {
+        let directory = tempfile::tempdir().unwrap();
+        let state = Arc::new(ProxyState::new(
+            KeyStore::new(),
+            ProxyLedger::durable(directory.path().join("recovery.db").to_str().unwrap(), 1)
+                .unwrap(),
+            Arc::new(InMemorySink::new()),
+            HashMap::new(),
+            None,
+        ));
+        (state, directory)
+    }
+
+    async fn converged_state() -> (Arc<ProxyState>, tempfile::TempDir) {
+        let (state, directory) = state();
+        enable(&state, Config::default()).unwrap();
+        recover(state.clone()).await.unwrap();
+        assert!(!recovery_degraded(&state), "fixture must start converged");
+        (state, directory)
+    }
+
+    /// Readiness reads the LAST COMPLETED pass's verdict, never `complete`:
+    /// once converged, a pass merely being in flight (cursor mid-walk, lock
+    /// released between slices) must not flap `/readyz` to 503.
+    #[tokio::test]
+    async fn gate_reads_the_last_completed_pass_not_the_one_in_flight() {
+        let (state, _directory) = converged_state().await;
+        let owner = state.buffered_accounting.get().expect("enabled");
+        {
+            let mut cursor = owner.recovery.lock().unwrap();
+            assert!(cursor.complete, "an empty inventory completes in one slice");
+            cursor.complete = false;
+            cursor.current = Some("vk:in-flight".into());
+        }
+        assert!(
+            !recovery_degraded(&state),
+            "a pass in flight must not flap readiness"
+        );
+    }
+
+    /// A verdict cannot vouch forever: with no pass completing within the
+    /// staleness bound (a ledger that never frees up), readiness goes 503.
+    #[tokio::test]
+    async fn verdict_expires_when_no_pass_completes() {
+        let (state, _directory) = converged_state().await;
+        let owner = state.buffered_accounting.get().expect("enabled");
+        owner.recovery.lock().unwrap().converged =
+            Some(std::time::Instant::now() - RECOVERY_VERDICT_STALE_AFTER);
+        assert!(
+            recovery_degraded(&state),
+            "a stale verdict must degrade readiness"
+        );
+    }
+
+    /// The 60 s maintenance sweep holds the ledger; a recovery tick that
+    /// collides with it is DEFERRED, not failed (serving.rs already classifies
+    /// it so). The previous pass's verdict must survive the collision — the
+    /// production shape is a quiet edge going 503 for a pass-length burst
+    /// every minute otherwise.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // Deliberately hold the ledger like the sweep does.
+    async fn routine_ledger_contention_defers_the_tick_without_dropping_the_verdict() {
+        let (state, _directory) = converged_state().await;
+        let sweep_holds_the_ledger = state.ledger.lock().unwrap();
+        let outcome = recover(state.clone()).await;
+        assert_eq!(outcome, Err("ledger_busy_contention"));
+        drop(sweep_holds_the_ledger);
+        let owner = state.buffered_accounting.get().expect("enabled");
+        assert!(
+            owner.recovery.lock().unwrap().converged.is_some(),
+            "a deferred tick must not clear the verdict"
+        );
+        assert!(
+            !recovery_degraded(&state),
+            "readiness must hold across routine contention"
+        );
+    }
+
+    /// Any OTHER pass failure is fail-visible: it clears the verdict until a
+    /// pass completes again.
+    #[tokio::test]
+    async fn failed_pass_clears_the_verdict() {
+        let (state, _directory) = converged_state().await;
+        // Draining closes the accounting operation guard, so the slice fails
+        // before touching the ledger — a non-contention failure.
+        state.lifecycle.begin_quiesce(Duration::from_secs(2));
+        let outcome = recover(state.clone()).await;
+        assert_eq!(outcome, Err("accounting closed"));
+        let owner = state.buffered_accounting.get().expect("enabled");
+        assert!(
+            owner.recovery.lock().unwrap().converged.is_none(),
+            "a failed pass must clear the verdict"
+        );
+    }
 }
