@@ -30,6 +30,13 @@ A partly published release remains incomplete even when some artifacts are avail
 - Aged-liability sweep and recovery converge around poisoned settled rows; settled rows are
   classified terminal before the dispatch machinery so receipts survive stale settlement
   state (#540, #544).
+- `/readyz` reports the last COMPLETED recovery pass instead of demanding that no pass be in
+  flight: with a multi-thousand-intent inventory the 1 s tick walks passes back-to-back and
+  the old gate read 503 essentially always. A tick deferred by the 60 s sweep's ledger hold
+  is no longer treated as a failed pass, and the verdict expires if no pass completes for
+  three sweep periods, so a stuck ledger still reads 503. In-flight intents and retained
+  owners keep holding readiness at 503 by design (ADR-0048), so a live-serving edge still
+  flaps under traffic (#548).
 
 ### Changed
 
