@@ -76,6 +76,18 @@ pub(crate) fn optional_role(value: &Value, key: &str, expected: &str) -> Result<
         Ok(())
     }
 }
+/// Anthropic labels ordinary model-issued tool calls `caller: {"type":"direct"}`,
+/// which is the portable default. Any other caller (for example code execution)
+/// binds the call to native server state and must not be projected.
+pub(crate) fn anthropic_direct_caller(block: &Value) -> bool {
+    match block.get("caller") {
+        None | Some(Value::Null) => true,
+        Some(Value::Object(caller)) => {
+            caller.len() == 1 && caller.get("type").and_then(Value::as_str) == Some("direct")
+        }
+        _ => false,
+    }
+}
 fn unique(ids: &mut BTreeSet<String>, value: &Value, key: &str) -> Result<(), ProviderError> {
     if ids.insert(id(value, key)?.into()) {
         Ok(())
@@ -212,7 +224,10 @@ fn messages(body: &Value) -> Result<Option<String>, ProviderError> {
             }
             "tool_use" => {
                 ordered(&mut phase, 3)?;
-                fields(block, &["type", "id", "name", "input"])?;
+                if !anthropic_direct_caller(block) {
+                    return Err(invalid());
+                }
+                fields(block, &["type", "id", "name", "input", "caller"])?;
                 unique(&mut ids, block, "id")?;
                 id(block, "name")?;
                 object_args(block.get("input").ok_or_else(invalid)?)?;
@@ -451,6 +466,28 @@ mod tests {
                 }
             }
             assert!(validate(family, &opaque).is_err(), "{family:?}");
+        }
+    }
+    #[test]
+    fn anthropic_direct_tool_caller_is_portable_and_other_callers_are_refused() {
+        // Captured shape from api.anthropic.com (claude-sonnet-4-6, 2026-12).
+        let body = json!({"model":"claude-sonnet-4-6","id":"msg_1","type":"message","role":"assistant",
+            "content":[{"type":"tool_use","id":"toolu_1","name":"read","input":{"path":"README.md"},"caller":{"type":"direct"}}],
+            "container":null,"stop_reason":"tool_use","stop_sequence":null,"stop_details":null,
+            "usage":{"input_tokens":561,"output_tokens":54},"diagnostics":null});
+        assert!(validate(Family::AnthropicMessages, &body).is_ok());
+        for caller in [
+            json!({"type":"code_execution","tool_id":"issuer-bound"}),
+            json!({"type":"direct","tool_id":"issuer-bound"}),
+            json!({"type":"future"}),
+            json!("direct"),
+        ] {
+            let mut other = body.clone();
+            other["content"][0]["caller"] = caller.clone();
+            assert!(
+                validate(Family::AnthropicMessages, &other).is_err(),
+                "{caller}"
+            );
         }
     }
     #[test]

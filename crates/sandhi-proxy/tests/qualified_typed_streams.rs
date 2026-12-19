@@ -966,6 +966,7 @@ async fn messages_native_output_is_preserved_or_refused_without_losing_source_ac
             "opaque_block",
             "future_event",
             "tool_caller",
+            "direct_tool",
             "initial_tool",
             "empty_tool",
         ] {
@@ -1004,6 +1005,9 @@ async fn messages_native_output_is_preserved_or_refused_without_losing_source_ac
                     if scenario == "tool_caller" {
                         block["caller"] = json!({"type":"code_execution","tool_id":"issuer-bound"});
                     }
+                    if scenario == "direct_tool" {
+                        block["caller"] = json!({"type":"direct"});
+                    }
                     frames += &message_frame(
                         json!({"type":"content_block_start","index":0,"content_block":block}),
                     );
@@ -1016,7 +1020,7 @@ async fn messages_native_output_is_preserved_or_refused_without_losing_source_ac
             frames += &message_frame(json!({"type":"message_stop"}));
             for flavor in ["chat", "messages", "responses", "gemini"] {
                 let (clean, output) = source_delivery(profile, flavor, frames.clone()).await;
-                let portable = matches!(scenario, "initial_tool" | "empty_tool");
+                let portable = matches!(scenario, "initial_tool" | "empty_tool" | "direct_tool");
                 assert_eq!(
                     clean,
                     flavor == "messages" || portable,
