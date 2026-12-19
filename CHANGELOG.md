@@ -17,6 +17,15 @@ the source version. See
 [RELEASING.md](RELEASING.md). PyPI/npm use trusted publishing; crates reuse the existing token.
 A partly published release remains incomplete even when some artifacts are available.
 
+## [Unreleased]
+
+### Fixed
+
+- Anthropic Messages `tool_use` blocks carrying the default `caller: {"type":"direct"}`
+  (now sent by api.anthropic.com on every tool call) project to portable output on both the
+  buffered and streaming typed paths instead of failing with `output_projection_error`.
+  Any other caller (for example `code_execution`) still requires native delivery.
+
 ## [0.27.1] — Source candidate, 2026-12-01
 
 ### Fixed

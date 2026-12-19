@@ -194,7 +194,12 @@ impl Projection {
                     }
                     "tool_use" => {
                         if !native {
-                            portable_fields(block, &["type", "id", "name", "input"])?;
+                            if !crate::buffered_fidelity::anthropic_direct_caller(block) {
+                                return Err(invalid(
+                                    "Messages non-direct tool callers require native projection",
+                                ));
+                            }
+                            portable_fields(block, &["type", "id", "name", "input", "caller"])?;
                         }
                         let input = block
                             .get("input")
