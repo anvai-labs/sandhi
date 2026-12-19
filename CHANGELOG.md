@@ -17,20 +17,37 @@ the source version. See
 [RELEASING.md](RELEASING.md). PyPI/npm use trusted publishing; crates reuse the existing token.
 A partly published release remains incomplete even when some artifacts are available.
 
-## [Unreleased]
+## [0.27.2] — Source candidate, 2026-12-19
 
 ### Fixed
 
+- `/readyz` reports the last COMPLETED recovery pass instead of demanding that no pass be in
+  flight: with a multi-thousand-intent inventory the 1 s tick walks passes back-to-back and
+  the old gate read 503 essentially always. A tick deferred by the 60 s sweep's ledger hold
+  is no longer treated as a failed pass, and the verdict expires if no pass completes for
+  three sweep periods, so a stuck ledger still reads 503. In-flight intents and retained
+  owners keep holding readiness at 503 by design (ADR-0048), so a live-serving edge still
+  flaps under traffic. This was filed under 0.27.1 after that tag was cut and ships here
+  for the first time (#548, #550).
 - Anthropic Messages `tool_use` blocks carrying the default `caller: {"type":"direct"}`
   (now sent by api.anthropic.com on every tool call) project to portable output on both the
   buffered and streaming typed paths instead of failing with `output_projection_error`.
-  Any other caller (for example `code_execution`) still requires native delivery.
+  Any other caller (for example `code_execution`) still requires native delivery (#555).
 - Guardrail evaluation of Anthropic Messages requests accepts (and sweeps) `caller` on
   assistant-history `tool_use` blocks, so clients replaying upstream output verbatim no longer
   fail closed. Translated Messages ingress now flags a non-direct tool caller as provider-bound
   opaque state instead of silently dropping it (so such histories need native delivery or an
   established affinity-pinned logical route), and flags unknown `tool_use` members as
-  unsupported content.
+  unsupported content (#558).
+
+### Security
+
+- Update `serde_json` to 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659) and
+  move off the yanked `serde`, `serde_core` and `serde_derive` 1.0.229 releases in the
+  workspace and binding lockfiles, and the yanked `ecdsa` 0.17.0 release in the workspace
+  lockfile. Move off the yanked `pin-project-lite` 0.2.17 release in all three Cargo
+  lockfiles. The scoped RSA and `crypto-bigint` advisory assessments are re-dated with
+  unchanged status and adapter fingerprints (#548, #556).
 
 ## [0.27.1] — Source candidate, 2026-12-01
 
@@ -45,13 +62,6 @@ A partly published release remains incomplete even when some artifacts are avail
 - Aged-liability sweep and recovery converge around poisoned settled rows; settled rows are
   classified terminal before the dispatch machinery so receipts survive stale settlement
   state (#540, #544).
-- `/readyz` reports the last COMPLETED recovery pass instead of demanding that no pass be in
-  flight: with a multi-thousand-intent inventory the 1 s tick walks passes back-to-back and
-  the old gate read 503 essentially always. A tick deferred by the 60 s sweep's ledger hold
-  is no longer treated as a failed pass, and the verdict expires if no pass completes for
-  three sweep periods, so a stuck ledger still reads 503. In-flight intents and retained
-  owners keep holding readiness at 503 by design (ADR-0048), so a live-serving edge still
-  flaps under traffic (#548).
 
 ### Changed
 
