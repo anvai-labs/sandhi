@@ -3168,6 +3168,48 @@ mod tests {
     }
 
     #[test]
+    fn anthropic_non_direct_tool_caller_stays_native_instead_of_disappearing() {
+        let body = |caller: serde_json::Value| {
+            json!({"model":"m","max_tokens":64,"messages":[
+                {"role":"user","content":"hi"},
+                {"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"read",
+                    "input":{"path":"a"},"caller":caller}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}
+            ]})
+        };
+        for (caller, portable) in [
+            (serde_json::Value::Null, true),
+            (json!({"type":"direct"}), true),
+            (
+                json!({"type":"code_execution","tool_id":"srvtoolu_1"}),
+                false,
+            ),
+            (json!({"type":"direct","tool_id":"x"}), false),
+            (json!("direct"), false),
+        ] {
+            let (request, _) = decode_request(
+                IngressDialect::Anthropic,
+                body(caller.clone()),
+                Default::default(),
+            )
+            .unwrap();
+            let features = &request.native_input.as_ref().unwrap().nonportable_features;
+            assert_eq!(
+                !features.contains(&sandhi_core::NativeInputFeatureV1::OpaqueState),
+                portable,
+                "{caller}"
+            );
+            assert_eq!(
+                request
+                    .native_input_for(sandhi_core::EndpointFamilyV1::OpenaiChatCompletions)
+                    .is_ok(),
+                portable,
+                "{caller}"
+            );
+        }
+    }
+
+    #[test]
     fn gemini_null_thinking_config_means_default() {
         let (request, _) = decode_gemini_request(
             json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}],

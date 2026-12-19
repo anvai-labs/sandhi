@@ -967,6 +967,8 @@ async fn messages_native_output_is_preserved_or_refused_without_losing_source_ac
             "future_event",
             "tool_caller",
             "direct_tool",
+            "direct_extra_caller",
+            "future_caller",
             "initial_tool",
             "empty_tool",
         ] {
@@ -1008,6 +1010,12 @@ async fn messages_native_output_is_preserved_or_refused_without_losing_source_ac
                     if scenario == "direct_tool" {
                         block["caller"] = json!({"type":"direct"});
                     }
+                    if scenario == "direct_extra_caller" {
+                        block["caller"] = json!({"type":"direct","tool_id":"issuer-bound"});
+                    }
+                    if scenario == "future_caller" {
+                        block["caller"] = json!({"type":"future","tool_id":"issuer-bound"});
+                    }
                     frames += &message_frame(
                         json!({"type":"content_block_start","index":0,"content_block":block}),
                     );
@@ -1015,7 +1023,7 @@ async fn messages_native_output_is_preserved_or_refused_without_losing_source_ac
                 }
             }
             frames += &message_frame(
-                json!({"type":"message_delta","delta":{"stop_reason":if scenario.ends_with("tool")||scenario=="tool_caller" {"tool_use"} else {"end_turn"}},"usage":{"output_tokens":4}}),
+                json!({"type":"message_delta","delta":{"stop_reason":if scenario.ends_with("tool")||scenario.ends_with("caller") {"tool_use"} else {"end_turn"}},"usage":{"output_tokens":4}}),
             );
             frames += &message_frame(json!({"type":"message_stop"}));
             for flavor in ["chat", "messages", "responses", "gemini"] {

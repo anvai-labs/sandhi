@@ -25,6 +25,10 @@ A partly published release remains incomplete even when some artifacts are avail
   (now sent by api.anthropic.com on every tool call) project to portable output on both the
   buffered and streaming typed paths instead of failing with `output_projection_error`.
   Any other caller (for example `code_execution`) still requires native delivery.
+- Guardrail evaluation of Anthropic Messages requests accepts (and sweeps) `caller` on
+  assistant-history `tool_use` blocks, so clients replaying upstream output verbatim no longer
+  fail closed. Translated Messages ingress now flags a non-direct tool caller as provider-bound
+  opaque state instead of silently dropping it.
 
 ## [0.27.1] — Source candidate, 2026-12-01
 
