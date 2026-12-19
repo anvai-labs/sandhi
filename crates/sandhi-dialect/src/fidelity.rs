@@ -84,7 +84,30 @@ pub(super) fn capture(request: &mut ChatRequestV1, family: EndpointFamilyV1) -> 
                 for block in blocks {
                     match block.get("type").and_then(Value::as_str) {
                         Some("thinking" | "redacted_thinking") => mark(Feature::OpaqueState),
-                        Some("tool_use") => saw_tool = true,
+                        Some("tool_use") => {
+                            saw_tool = true;
+                            // A non-default caller (e.g. code execution) binds the
+                            // call to provider-side state the portable call drops.
+                            if !direct_caller(block) {
+                                mark(Feature::OpaqueState);
+                            }
+                            // Members the portable call cannot carry must not vanish.
+                            if block.as_object().is_some_and(|fields| {
+                                fields.keys().any(|key| {
+                                    !matches!(
+                                        key.as_str(),
+                                        "type"
+                                            | "id"
+                                            | "name"
+                                            | "input"
+                                            | "caller"
+                                            | "cache_control"
+                                    )
+                                })
+                            }) {
+                                mark(Feature::UnsupportedContent);
+                            }
+                        }
                         Some("text") => {
                             if saw_tool {
                                 mark(Feature::UnsupportedContent);
@@ -226,6 +249,17 @@ pub(super) fn capture(request: &mut ChatRequestV1, family: EndpointFamilyV1) -> 
     request.capture_native_input(family, features)
 }
 
+/// Anthropic's default tool caller is `{"type":"direct"}` (or absent); only that
+/// origin is faithfully represented by a portable tool call.
+fn direct_caller(block: &Value) -> bool {
+    match block.get("caller") {
+        None | Some(Value::Null) => true,
+        Some(Value::Object(caller)) => {
+            caller.len() == 1 && caller.get("type").and_then(Value::as_str) == Some("direct")
+        }
+        _ => false,
+    }
+}
 fn array(value: Option<&Value>) -> &[Value] {
     value
         .and_then(Value::as_array)

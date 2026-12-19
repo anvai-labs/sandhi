@@ -584,6 +584,10 @@ fn anthropic_messages_block_rule_matches_every_text_surface() {
         // tool_use input
         anthropic_body(json!([{"role":"assistant","content":[
             {"type":"tool_use","id":"t1","name":"read","input":{"path":"SECRET-6"}}]}])),
+        // tool_use caller (swept, not merely tolerated)
+        anthropic_body(json!([{"role":"assistant","content":[
+            {"type":"tool_use","id":"t1","name":"read","input":{},
+             "caller":{"type":"code_execution","tool_id":"SECRET-10"}}]}])),
         // tool_result payload (string and nested text block)
         anthropic_body(json!([{"role":"user","content":[
             {"type":"tool_result","tool_use_id":"t1","content":"SECRET-7"}]}])),
@@ -739,6 +743,10 @@ fn anthropic_messages_real_sdk_shapes_forward() {
         anthropic_body(json!([{"role":"user","content":[
             {"type":"tool_result","tool_use_id":"t1","content":"ok",
              "cache_control":{"type":"ephemeral"}}]}])),
+        // verbatim-replayed tool_use carrying the API's default caller
+        anthropic_body(json!([{"role":"assistant","content":[
+            {"type":"tool_use","id":"t1","name":"read","input":{"path":"a"},
+             "caller":{"type":"direct"}}]}])),
         // documented top-level params
         serde_json::to_vec(&json!({"model":"m","max_tokens":1,
             "service_tier":"standard",
