@@ -28,7 +28,9 @@ A partly published release remains incomplete even when some artifacts are avail
 - Guardrail evaluation of Anthropic Messages requests accepts (and sweeps) `caller` on
   assistant-history `tool_use` blocks, so clients replaying upstream output verbatim no longer
   fail closed. Translated Messages ingress now flags a non-direct tool caller as provider-bound
-  opaque state instead of silently dropping it.
+  opaque state instead of silently dropping it (so such histories need native delivery or an
+  established affinity-pinned logical route), and flags unknown `tool_use` members as
+  unsupported content.
 
 ## [0.27.1] — Source candidate, 2026-12-01
 

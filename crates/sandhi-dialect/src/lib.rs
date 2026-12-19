@@ -3210,6 +3210,33 @@ mod tests {
     }
 
     #[test]
+    fn anthropic_unknown_tool_use_member_stays_native_instead_of_disappearing() {
+        let (request, _) = decode_request(
+            IngressDialect::Anthropic,
+            json!({"model":"m","max_tokens":64,"messages":[
+                {"role":"user","content":"hi"},
+                {"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"read",
+                    "input":{},"future_member":"state"}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}
+            ]}),
+            Default::default(),
+        )
+        .unwrap();
+        assert!(request
+            .native_input
+            .as_ref()
+            .unwrap()
+            .nonportable_features
+            .contains(&sandhi_core::NativeInputFeatureV1::UnsupportedContent));
+        assert!(request
+            .native_input_for(sandhi_core::EndpointFamilyV1::OpenaiChatCompletions)
+            .is_err());
+        assert!(request
+            .native_input_for(sandhi_core::EndpointFamilyV1::AnthropicMessages)
+            .is_ok());
+    }
+
+    #[test]
     fn gemini_null_thinking_config_means_default() {
         let (request, _) = decode_gemini_request(
             json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}],

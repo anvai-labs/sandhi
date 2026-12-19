@@ -91,6 +91,22 @@ pub(super) fn capture(request: &mut ChatRequestV1, family: EndpointFamilyV1) -> 
                             if !direct_caller(block) {
                                 mark(Feature::OpaqueState);
                             }
+                            // Members the portable call cannot carry must not vanish.
+                            if block.as_object().is_some_and(|fields| {
+                                fields.keys().any(|key| {
+                                    !matches!(
+                                        key.as_str(),
+                                        "type"
+                                            | "id"
+                                            | "name"
+                                            | "input"
+                                            | "caller"
+                                            | "cache_control"
+                                    )
+                                })
+                            }) {
+                                mark(Feature::UnsupportedContent);
+                            }
                         }
                         Some("text") => {
                             if saw_tool {
