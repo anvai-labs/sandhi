@@ -904,8 +904,19 @@ fn inspect_anthropic_blocks(
                 sweep_extras!();
             }
             "tool_use" => {
-                if !keys_are(block, &["type", "id", "name", "input"], BLOCK_EXTRAS) {
+                // `caller` is the Messages API's tool-invocation origin, which
+                // api.anthropic.com echoes on every tool_use (`{"type":"direct"}`)
+                // and verbatim-replaying clients send back in history. Its
+                // string content is swept like every other member.
+                if !keys_are(
+                    block,
+                    &["type", "id", "name", "input"],
+                    &["cache_control", "citations", "caller"],
+                ) {
                     return Err(EvaluationError);
+                }
+                if let Some(caller) = block.get("caller") {
+                    collect(caller, parts, 0)?;
                 }
                 parts.push(
                     block
