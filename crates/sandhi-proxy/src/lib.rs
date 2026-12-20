@@ -206,24 +206,30 @@ impl TlsConfig {
         // reqwest's feature graph can enable both rustls providers. Select one
         // locally instead of mutating process-global provider state (an
         // embedding application may already have made its own choice).
-        let server = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|error| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("selecting safe TLS protocol versions: {error}"),
-            )
-        })?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|error| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("validating TLS certificate and private key: {error}"),
-            )
-        })?;
+        //
+        // `ring` is the provider this crate selects by feature in Cargo.toml, so
+        // it stays the choice here. rustls 0.23.48 deprecates this constructor
+        // because `ring` offers no post-quantum algorithms. Moving to
+        // `aws-lc-rs` changes build requirements and key exchange for every
+        // deployment; that is a separate decision, not a dependency bump.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let server = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .map_err(|error| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("selecting safe TLS protocol versions: {error}"),
+                )
+            })?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|error| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("validating TLS certificate and private key: {error}"),
+                )
+            })?;
         Ok(Self {
             acceptor: tokio_rustls::TlsAcceptor::from(Arc::new(server)),
         })
