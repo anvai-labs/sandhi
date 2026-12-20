@@ -17,6 +17,23 @@ the source version. See
 [RELEASING.md](RELEASING.md). PyPI/npm use trusted publishing; crates reuse the existing token.
 A partly published release remains incomplete even when some artifacts are available.
 
+## [Unreleased]
+
+### Security
+
+- rustls 0.23.46 → 0.23.49. 0.23.47 fixes a further case of GHSA-2mjx-qc3c-rqvc
+  (early-data record alignment; the proxy never enables early data). The upgrade also
+  changes both sides of the TLS handshake, because the `ring` provider now prefers
+  P-384 over X25519 and P-256:
+  - Outbound provider and OIDC connections send a P-384 key share first.
+  - The opt-in TLS listener negotiates P-384 whenever the client lists it, whichever
+    key share the client sent. A client that sends only an X25519 key share therefore
+    gets one HelloRetryRequest per new connection (one extra round trip).
+  - A connection to or from a peer without P-384 falls back to X25519 or P-256.
+
+  `ring` offers no post-quantum key exchange; choosing a different provider is a
+  separate decision.
+
 ## [0.27.2] — Source candidate, 2026-12-19
 
 ### Fixed
