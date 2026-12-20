@@ -12,6 +12,8 @@ mod access;
 pub mod auth;
 pub mod backend;
 pub mod client_credentials;
+#[cfg(test)]
+mod client_hello;
 mod codec;
 pub mod config;
 pub mod deadlines;
@@ -203,33 +205,28 @@ impl TlsConfig {
                 format!("parsing TLS private key: {error}"),
             )
         })?;
-        // reqwest's feature graph can enable both rustls providers. Select one
-        // locally instead of mutating process-global provider state (an
-        // embedding application may already have made its own choice).
-        //
-        // `ring` is the provider this crate selects by feature in Cargo.toml, so
-        // it stays the choice here. rustls 0.23.48 deprecates this constructor
-        // because `ring` offers no post-quantum algorithms. Moving to
-        // `aws-lc-rs` changes build requirements and key exchange for every
-        // deployment; that is a separate decision, not a dependency bump.
-        #[allow(deprecated)]
-        let provider = rustls::crypto::ring::default_provider();
-        let server = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
-            .with_safe_default_protocol_versions()
-            .map_err(|error| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("selecting safe TLS protocol versions: {error}"),
-                )
-            })?
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .map_err(|error| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("validating TLS certificate and private key: {error}"),
-                )
-            })?;
+        // The provider every Sandhi TLS connection uses (ADR-0051). Its first
+        // key-exchange group is the hybrid post-quantum `X25519MLKEM768`; a client
+        // without it negotiates P-384, then X25519 or P-256. Named here rather
+        // than installed process-wide, so an embedding application keeps its own
+        // choice for its own connections.
+        let server =
+            rustls::ServerConfig::builder_with_provider(sandhi_providers::tls::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .map_err(|error| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("selecting safe TLS protocol versions: {error}"),
+                    )
+                })?
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .map_err(|error| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("validating TLS certificate and private key: {error}"),
+                    )
+                })?;
         Ok(Self {
             acceptor: tokio_rustls::TlsAcceptor::from(Arc::new(server)),
         })
@@ -1387,6 +1384,92 @@ mod server_lifecycle_tests {
         assert_eq!(mismatch.kind(), std::io::ErrorKind::InvalidInput);
     }
 
+    /// One handshake against a listener built from the production `TlsConfig`, with the
+    /// client offering `groups`. Returns the group each side reports.
+    ///
+    /// The fixture certificate is self-signed, so it is its own trust anchor.
+    async fn listener_handshake(
+        groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+    ) -> (String, String) {
+        use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
+
+        let group = |negotiated: Option<&'static dyn rustls::crypto::SupportedKxGroup>| {
+            negotiated
+                .map(|group| format!("{:?}", group.name()))
+                .unwrap_or_default()
+        };
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tls");
+        let acceptor = TlsConfig::from_pem_files(
+            fixture.join("localhost-cert.pem"),
+            fixture.join("localhost-key.pem"),
+        )
+        .expect("the fixture identity")
+        .acceptor;
+        let mut roots = rustls::RootCertStore::empty();
+        let certificate = CertificateDer::from_pem_slice(include_bytes!(
+            "../tests/fixtures/tls/localhost-cert.pem"
+        ))
+        .expect("the fixture certificate");
+        roots.add(certificate).expect("the anchor");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = async {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let tls = acceptor.accept(stream).await.expect("handshake");
+            group(tls.get_ref().1.negotiated_key_exchange_group())
+        };
+        let mut provider = sandhi_providers::tls::crypto_provider().as_ref().clone();
+        provider.kx_groups = groups;
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let client = async {
+            let stream = tokio::net::TcpStream::connect(address)
+                .await
+                .expect("connect");
+            let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+                .connect(
+                    ServerName::try_from("localhost").expect("a valid server name"),
+                    stream,
+                )
+                .await
+                .expect("client handshake");
+            group(tls.get_ref().1.negotiated_key_exchange_group())
+        };
+        tokio::join!(client, server)
+    }
+
+    #[tokio::test]
+    async fn tls_listener_negotiates_the_hybrid_post_quantum_group_first() {
+        use rustls::crypto::aws_lc_rs::kx_group;
+        let ladder = sandhi_providers::tls::crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|group| format!("{:?}", group.name()))
+            .collect::<Vec<_>>();
+        assert_eq!(ladder.first().map(String::as_str), Some("X25519MLKEM768"));
+
+        let ladder = sandhi_providers::tls::crypto_provider().kx_groups.clone();
+        let (client, server) = listener_handshake(ladder).await;
+        assert_eq!(client, "X25519MLKEM768");
+        assert_eq!(server, "X25519MLKEM768");
+
+        // A client without the hybrid group still completes a handshake, on the strongest
+        // classical group it offers.
+        let (client, server) = listener_handshake(vec![kx_group::SECP384R1]).await;
+        assert_eq!(client, "secp384r1");
+        assert_eq!(server, "secp384r1");
+
+        let (client, server) = listener_handshake(vec![kx_group::X25519]).await;
+        assert_eq!(client, "X25519");
+        assert_eq!(server, "X25519");
+    }
+
     #[tokio::test]
     async fn shutdown_bounds_a_stalled_tls_handshake_by_the_grace_deadline() {
         use tokio::io::AsyncReadExt;
@@ -1515,9 +1598,16 @@ mod server_lifecycle_tests {
             ConnectionPolicy::default(),
         ));
         let client_call = tokio::spawn(async move {
-            let _ = reqwest::get(format!("http://{addr}/stuck")).await;
+            // Not `reqwest::get`: it builds a default client, which has no crypto provider
+            // to fall back to in this dependency graph and would panic inside this task.
+            let _ = sandhi_providers::tls::platform_client()
+                .get(format!("http://{addr}/stuck"))
+                .send()
+                .await;
         });
-        entered.notified().await;
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("the stuck request must reach the handler");
         shutdown_tx.send(()).unwrap();
 
         let error = tokio::time::timeout(Duration::from_secs(1), server)

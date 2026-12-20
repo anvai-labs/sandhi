@@ -320,7 +320,7 @@ fn roles_are_explicit_and_inference_does_not_imply_operator_access() {
 fn offline_oidc() -> Oidc {
     Oidc {
         config: config(),
-        http: reqwest::Client::new(),
+        http: sandhi_providers::tls::platform_client(),
         secret: None,
         introspection_url: "https://sso.example.test/introspect".into(),
         userinfo_url: None,
@@ -2138,4 +2138,22 @@ fn policy_missing_group_claim_is_unknown_not_empty_membership() {
     value.as_object_mut().unwrap().remove("groups");
     let missing = oidc.introspection_identity(&value).unwrap();
     assert!(!oidc.policy_identity(&missing, true).directory_known);
+}
+
+/// `Oidc::new` builds the OIDC HTTP client itself. Read the first ClientHello it sends.
+#[tokio::test]
+async fn oidc_client_offers_the_hybrid_post_quantum_group_first() {
+    use crate::client_hello::{assert_hybrid_first, offered_key_shares};
+
+    let (address, offered) = offered_key_shares().await;
+    let mut c = config();
+    c.issuer = format!("https://{address}/oidc");
+    // The listener closes without a handshake, so discovery fails. The offer is what is
+    // under test.
+    let (connected, offered) = tokio::join!(
+        Oidc::new(c),
+        tokio::time::timeout(std::time::Duration::from_secs(10), offered)
+    );
+    assert!(connected.is_err());
+    assert_hybrid_first(&offered.expect("the OIDC client must send a ClientHello"));
 }

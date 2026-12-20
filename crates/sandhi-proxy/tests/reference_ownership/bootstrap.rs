@@ -54,6 +54,10 @@ async fn public_serve_bootstraps_native_issuer_automatically_and_preserves_own_s
             Duration::from_secs(2),
         ));
         let client = reqwest::Client::builder()
+            .use_preconfigured_tls(
+                sandhi_providers::tls::platform_client_config()
+                    .expect("the platform trust store must load"),
+            )
             .no_proxy()
             .timeout(Duration::from_secs(3))
             .build()
