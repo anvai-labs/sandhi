@@ -12,10 +12,16 @@ or sent to registries/download hosts. --repo defaults to GITHUB_REPOSITORY, then
 anvai-labs/sandhi. Platform overrides describe the release matrix, not this machine.
 
 Registry checks inspect version metadata, not installation or binary compatibility.
-GitHub archives are streamed to verify byte size and SHA-256 when GitHub supplies a
-digest; bytes are not saved, extracted or executed. A missing digest is disclosed.
+npm publishes return before the registry serves the new packages, and the registry warns
+that processing "may take a few minutes", so each npm tarball is streamed and checked
+against the digest the registry advertises. GitHub archives are streamed to verify byte
+size and SHA-256 when GitHub supplies a digest; bytes are not saved, extracted or
+executed. A missing GitHub digest is disclosed.
 Network reads have timeouts/size limits; a shared deadline bounds retries and streaming
-checks. Use an outer process/job timeout as well for stalled OS/network operations.
+checks. The default budget is ten minutes, long enough for npm's processing, and npm is
+verified last: a package that never appears cannot use up the budget before the other
+targets are diagnosed.
+Use an outer process/job timeout as well for stalled OS/network operations.
 Exit 0: every explicitly expected artifact verified; 1: missing/unavailable/invalid;
 2: invalid configuration. HTTP authentication/rate/server errors are NOT absence.
 """
@@ -23,6 +29,7 @@ Exit 0: every explicitly expected artifact verified; 1: missing/unavailable/inva
 from __future__ import annotations
 
 import argparse
+import base64
 from dataclasses import dataclass
 from enum import Enum
 import hashlib
@@ -42,6 +49,10 @@ CRATES = ("sandhi-core", "sandhi-providers", "sandhi-dialect", "sandhi-store", "
 PYPI_PACKAGE = "sandhi-gateway"
 NPM_PACKAGE = "@anvailabs/sandhi"
 TARGETS = ("pypi", "crates", "npm", "github")
+# Verification order. npm returns from a publish while the registry is still processing the
+# package, so it is the one target that may need minutes; it goes last so that a package
+# which never appears cannot use up the shared deadline before the others are diagnosed.
+VERIFY_ORDER = ("pypi", "crates", "github", "npm")
 PYPI_PLATFORMS = ("linux-x86_64", "linux-aarch64", "macos-arm64", "windows-amd64")
 NPM_PLATFORMS = ("linux-x64-gnu", "darwin-arm64")
 BINARY_TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-apple-darwin")
@@ -49,6 +60,8 @@ MAX_JSON_BYTES = 8 * 1024 * 1024
 MAX_JSON_DEPTH = 64
 MAX_ASSET_BYTES = 128 * 1024 * 1024
 SHA256 = re.compile(r"[0-9a-fA-F]{64}\Z")
+NPM_SHA1 = re.compile(r"[0-9a-f]{40}\Z")
+NPM_SHA512 = re.compile(r"sha512-[A-Za-z0-9+/]+={0,2}\Z")
 
 
 class Status(str, Enum):
@@ -141,7 +154,7 @@ class SafeRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class Client:
-    def __init__(self, *, timeout=20, deadline_seconds=300, token=None, opener=None,
+    def __init__(self, *, timeout=20, deadline_seconds=600, token=None, opener=None,
                  clock=time.monotonic):
         self.timeout = timeout
         self.clock = clock
@@ -152,8 +165,17 @@ class Client:
     def remaining(self):
         return max(0, self.deadline - self.clock())
 
-    def fetch(self, url, *, size=None, digest=None):
-        """Only safe reasons leave this boundary, never exception text or response bodies."""
+    def fetch(self, url, *, size=None, digest=None, limit=None, algorithm="sha256",
+              noun="archive", source="release metadata"):
+        """Stream a JSON document (the default) or an asset; only safe reasons leave here.
+
+        An asset of declared `size` must match it exactly; `limit` caps an asset of
+        undeclared size. `digest` is the expected hex digest under `algorithm`.
+        Response bodies and exception text never leave this boundary.
+        """
+        asset = size is not None or limit is not None
+        label = algorithm.upper()
+        label = label[:3] + "-" + label[3:] if label.startswith("SHA") else label
         if self.remaining() <= 0:
             return Result(Status.UNAVAILABLE, "verification deadline exceeded")
         try:
@@ -162,7 +184,8 @@ class Client:
             return invalid("unsupported resource URL")
         if parsed.scheme != "https" or parsed.username or parsed.password:
             return invalid("unsupported resource URL")
-        headers = {"User-Agent": USER_AGENT, "Accept": "application/json" if size is None else "application/octet-stream"}
+        headers = {"User-Agent": USER_AGENT,
+                   "Accept": "application/octet-stream" if asset else "application/json"}
         if self.token and parsed.hostname == "api.github.com":
             headers["Authorization"] = "Bearer " + self.token
         request = urllib.request.Request(url, headers=headers)
@@ -170,29 +193,35 @@ class Client:
             with self.open(request, timeout=min(self.timeout, self.remaining())) as response:
                 if response.status != 200:
                     return Result(Status.UNAVAILABLE, "unexpected HTTP status")
-                limit = MAX_JSON_BYTES if size is None else min(size, MAX_ASSET_BYTES)
-                chunks, received, checksum = [], 0, hashlib.sha256()
+                ceiling = MAX_ASSET_BYTES if asset else MAX_JSON_BYTES
+                for bound in (size, limit):
+                    if bound is not None:
+                        ceiling = min(ceiling, bound)
+                chunks, received = [], 0
+                checksum = hashlib.new(algorithm, usedforsecurity=False)
                 while True:
                     if self.remaining() <= 0:
                         return Result(Status.UNAVAILABLE, "verification deadline exceeded")
                     # Return available bytes so drip-fed bodies cannot defer the deadline
                     # check until a large read() buffer is full.
-                    chunk = response.read1(min(65536, limit - received + 1))
+                    chunk = response.read1(min(65536, ceiling - received + 1))
                     if not chunk:
                         break
                     received += len(chunk)
-                    if received > limit:
+                    if received > ceiling:
                         return invalid("response exceeds declared size or configured byte limit")
-                    if size is None:
-                        chunks.append(chunk)
-                    else:
+                    if asset:
                         checksum.update(chunk)
-                if size is not None:
-                    if received != size:
-                        return invalid("archive byte size does not match release metadata")
+                    else:
+                        chunks.append(chunk)
+                if asset:
+                    if size is not None and received != size:
+                        return invalid(f"{noun} byte size does not match {source}")
+                    if received == 0:
+                        return invalid(f"{noun} is empty")
                     if digest is not None and checksum.hexdigest() != digest.lower():
-                        return invalid("archive SHA-256 does not match release metadata")
-                    return Result(Status.OK, "archive size and SHA-256 verified" if digest else
+                        return invalid(f"{noun} {label} does not match {source}")
+                    return Result(Status.OK, f"{noun} size and {label} verified" if digest else
                                   "archive size verified; GitHub SHA-256 unavailable")
                 data = bounded_json(b"".join(chunks))
                 if not isinstance(data, dict):
@@ -311,6 +340,31 @@ def npm_metadata(client, package, version):
     return fetched
 
 
+def npm_tarball(client, record):
+    """Download a package's tarball and check it against the digest the registry advertises."""
+    dist = record["dist"]
+    integrity = dist.get("integrity")
+    if integrity is not None:
+        # Once the registry publishes an integrity it decides the check; a malformed one is
+        # never an occasion to fall back to the weaker shasum.
+        malformed = invalid("npm artifact integrity metadata is malformed or unsupported")
+        if not isinstance(integrity, str) or not NPM_SHA512.fullmatch(integrity):
+            return malformed
+        try:
+            expected = base64.b64decode(integrity[7:], validate=True)
+        except ValueError:
+            return malformed
+        if len(expected) != 64:
+            return malformed
+        return client.fetch(dist["tarball"], limit=MAX_ASSET_BYTES, digest=expected.hex(),
+                            algorithm="sha512", noun="tarball", source="registry metadata")
+    shasum = dist.get("shasum")
+    if isinstance(shasum, str) and NPM_SHA1.fullmatch(shasum.lower()):
+        return client.fetch(dist["tarball"], limit=MAX_ASSET_BYTES, digest=shasum.lower(),
+                            algorithm="sha1", noun="tarball", source="registry metadata")
+    return invalid("npm artifact integrity metadata absent")
+
+
 def check_npm(client, version, platforms=NPM_PLATFORMS):
     fetched = npm_metadata(client, NPM_PACKAGE, version)
     if fetched.status != Status.OK:
@@ -318,6 +372,11 @@ def check_npm(client, version, platforms=NPM_PLATFORMS):
     dependencies = fetched.data.get("optionalDependencies")
     if not isinstance(dependencies, dict):
         return invalid("npm main package lacks optionalDependencies; legacy structural defect, not registry absence")
+    # The registry serves a version's metadata before it can serve its tarball, so each one
+    # is downloaded: a metadata-only check passes on a package nobody can install yet.
+    checked = npm_tarball(client, fetched.data)
+    if checked.status != Status.OK:
+        return Result(checked.status, "main package tarball: " + checked.reason)
     for platform in platforms:
         package = NPM_PACKAGE + "-" + platform
         if dependencies.get(package) != version:
@@ -331,7 +390,11 @@ def check_npm(client, version, platforms=NPM_PLATFORMS):
             return invalid("npm platform package OS/CPU declarations mismatch")
         if platform == "linux-x64-gnu" and "libc" in data and data["libc"] != ["glibc"]:
             return invalid("npm Linux GNU package declares an incompatible libc")
-    return Result(Status.OK, "main and expected platform versions/dependencies verified (metadata)")
+        checked = npm_tarball(client, data)
+        if checked.status != Status.OK:
+            return Result(checked.status, platform + " tarball: " + checked.reason)
+    return Result(Status.OK, "main and expected platform versions/dependencies verified; "
+                  f"{len(platforms) + 1} tarballs match the digests the registry advertises")
 
 
 def check_github(client, version, repo, targets=BINARY_TARGETS):
@@ -381,10 +444,13 @@ def parse_args(argv=None, environ=None):
     parser.add_argument("--pypi-platforms", default=",".join(PYPI_PLATFORMS))
     parser.add_argument("--npm-platforms", default=",".join(NPM_PLATFORMS))
     parser.add_argument("--binary-targets", default=",".join(BINARY_TARGETS))
-    parser.add_argument("--attempts", type=int, default=6)
+    # npm returns from a publish while the registry is still processing the package ("may
+    # take a few minutes to become available"), so the default budget is ten minutes: thirty
+    # attempts twenty seconds apart, bounded by the shared deadline.
+    parser.add_argument("--attempts", type=int, default=30)
     parser.add_argument("--backoff-seconds", type=float, default=20)
     parser.add_argument("--timeout-seconds", type=float, default=20)
-    parser.add_argument("--deadline-seconds", type=float, default=300)
+    parser.add_argument("--deadline-seconds", type=float, default=600)
     args = parser.parse_args(argv)
     try:
         args.version = stable_version(args.tag)
@@ -397,8 +463,8 @@ def parse_args(argv=None, environ=None):
         args.pypi_platforms = selection(args.pypi_platforms, PYPI_PLATFORMS, "PyPI platforms")
         args.npm_platforms = selection(args.npm_platforms, NPM_PLATFORMS, "npm platforms")
         args.binary_targets = selection(args.binary_targets, BINARY_TARGETS, "binary targets")
-        if not 1 <= args.attempts <= 10:
-            raise ValueError("attempts must be between 1 and 10")
+        if not 1 <= args.attempts <= 30:
+            raise ValueError("attempts must be between 1 and 30")
         for name, minimum, maximum in (("backoff_seconds", 0, 60), ("timeout_seconds", .1, 60),
                                        ("deadline_seconds", .1, 900)):
             value = getattr(args, name)
@@ -422,7 +488,7 @@ def main(argv=None, *, environ=None, client=None, emit=print, sleep=time.sleep):
         "github": [("GitHub archives", lambda: check_github(client, args.version, args.repo, args.binary_targets))],
     }
     failed = False
-    for target in TARGETS:
+    for target in VERIFY_ORDER:
         if target not in args.targets:
             emit(f"SKIP {target}: explicitly not expected; unverified")
             continue
