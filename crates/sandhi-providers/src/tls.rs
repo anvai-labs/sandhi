@@ -71,8 +71,9 @@ impl Identity {
     /// Parse a PEM file that holds a certificate chain and one private key.
     ///
     /// This accepts what reqwest's `Identity::from_pem` accepted on Sandhi's behalf:
-    /// CERTIFICATE sections in order, and the last private key of any of the three kinds. Any
-    /// other section, a file without a certificate or one without a key is refused.
+    /// CERTIFICATE sections in order, and the last private key of any of the three kinds. A
+    /// section of any other recognised kind, a file without a certificate or one without a key
+    /// is refused. A section whose label is not recognised is skipped.
     pub fn from_pem(pem: &[u8]) -> Result<Self, String> {
         let mut certificates = Vec::new();
         let mut keys = Vec::new();
@@ -85,7 +86,12 @@ impl Identity {
                 SectionKind::PrivateKey => keys.push(PrivateKeyDer::Pkcs8(data.into())),
                 SectionKind::RsaPrivateKey => keys.push(PrivateKeyDer::Pkcs1(data.into())),
                 SectionKind::EcPrivateKey => keys.push(PrivateKeyDer::Sec1(data.into())),
-                _ => return Err("identity PEM file holds no valid certificate".to_string()),
+                _ => {
+                    return Err(
+                        "identity PEM file holds a section that is neither a certificate nor a private key"
+                            .to_string(),
+                    )
+                }
             }
         }
         match (keys.pop(), certificates.is_empty()) {
@@ -137,6 +143,10 @@ pub fn platform_client() -> reqwest::Client {
 }
 
 /// The anchors for one client. `platform` supplies the platform store.
+///
+/// A certificate named for one client is trusted by that client alone: [`Trust::Certificates`]
+/// replaces the platform store with the named certificates, [`Trust::Platform`] takes the
+/// platform store as it is, and [`Trust::PlatformAndCertificates`] adds them to it.
 fn anchors(
     trust: Trust,
     certificates: &[CertificateDer<'static>],
@@ -144,7 +154,8 @@ fn anchors(
 ) -> Result<rustls::RootCertStore, String> {
     let mut roots = match trust {
         Trust::Certificates => rustls::RootCertStore::empty(),
-        Trust::Platform | Trust::PlatformAndCertificates => platform()?,
+        Trust::Platform => return platform(),
+        Trust::PlatformAndCertificates => platform()?,
     };
     for certificate in certificates {
         roots
@@ -181,9 +192,16 @@ fn config_from(
 /// extensions; those are skipped. Loading fails only when the store yielded certificates and
 /// not one of them was usable, as it did when reqwest loaded them.
 fn platform_roots() -> Result<rustls::RootCertStore, String> {
+    roots_over(rustls_native_certs::load_native_certs)
+}
+
+/// [`platform_roots`], with the native store supplied by `native`.
+fn roots_over(
+    native: impl FnOnce() -> rustls_native_certs::CertificateResult,
+) -> Result<rustls::RootCertStore, String> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let native = rustls_native_certs::load_native_certs();
+    let native = native();
     let (mut usable, mut rejected) = (0usize, 0usize);
     for certificate in native.certs {
         match roots.add(certificate) {
@@ -210,7 +228,8 @@ fn platform_roots() -> Result<rustls::RootCertStore, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        anchors, client_config, config_from, crypto_provider, platform_roots, Identity, Trust,
+        anchors, client_config, config_from, crypto_provider, platform_roots, roots_over, Identity,
+        Trust,
     };
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use std::sync::Arc;
@@ -417,10 +436,75 @@ mod tests {
         assert_eq!(groups, [HYBRID, "secp384r1", "X25519", "secp256r1"]);
     }
 
+    /// A native-store result holding `certificates` and no load errors.
+    fn native(certificates: &[CertificateDer<'static>]) -> rustls_native_certs::CertificateResult {
+        let mut native = rustls_native_certs::CertificateResult::default();
+        native.certs = certificates.to_vec();
+        native
+    }
+
+    /// The subjects a store names, in the encoding the store reports them.
+    fn subjects(roots: &rustls::RootCertStore) -> Vec<Vec<u8>> {
+        roots
+            .subjects()
+            .iter()
+            .map(|name| name.as_ref().to_vec())
+            .collect()
+    }
+
     #[test]
-    fn the_platform_store_always_includes_mozillas_roots() {
+    fn the_platform_store_loads_and_holds_at_least_mozillas_roots() {
+        // The real platform store. This only shows that it loads with at least as many
+        // certificates as Mozilla's set: a host's own store can be that large by itself.
         let roots = platform_roots().expect("platform roots");
         assert!(roots.len() >= webpki_roots::TLS_SERVER_ROOTS.len());
+    }
+
+    #[test]
+    fn mozillas_roots_are_added_whatever_the_native_store_holds() {
+        // Checked without the host's own store, which can cover every Mozilla root by name.
+        let mut mozilla = rustls::RootCertStore::empty();
+        mozilla.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let loaded = subjects(&roots_over(|| native(&[])).expect("an empty native store loads"));
+        assert_eq!(loaded.len(), mozilla.len());
+        for subject in subjects(&mozilla) {
+            assert!(
+                loaded.contains(&subject),
+                "Mozilla's roots are missing from the platform store"
+            );
+        }
+    }
+
+    #[test]
+    fn the_native_store_joins_mozillas_roots_and_skips_what_it_cannot_parse() {
+        let authority = Authority::new();
+        let roots = roots_over(|| native(&[authority.der(), CertificateDer::from(vec![1, 2, 3])]))
+            .expect("a usable native certificate loads");
+        assert_eq!(
+            roots.len(),
+            webpki_roots::TLS_SERVER_ROOTS.len() + 1,
+            "Mozilla's roots, the usable native certificate and nothing unusable"
+        );
+    }
+
+    #[test]
+    fn a_native_store_whose_certificates_are_all_unusable_fails_to_load() {
+        let error = roots_over(|| native(&[CertificateDer::from(vec![1, 2, 3])]))
+            .expect_err("no usable native certificate");
+        assert_eq!(error, "zero valid certificates found in native root store");
+    }
+
+    #[test]
+    fn load_errors_are_reported_when_no_native_certificate_is_usable() {
+        let mut unusable = native(&[CertificateDer::from(vec![1, 2, 3])]);
+        unusable.errors.push(rustls_native_certs::Error {
+            context: "reading the native store",
+            kind: rustls_native_certs::ErrorKind::Os(Box::new(std::io::Error::other(
+                "store unavailable",
+            ))),
+        });
+        let error = roots_over(|| unusable).expect_err("no usable native certificate");
+        assert_eq!(error, "reading the native store: store unavailable");
     }
 
     #[tokio::test]
@@ -479,16 +563,31 @@ mod tests {
 
     #[tokio::test]
     async fn platform_trust_ignores_certificates_passed_with_it() {
+        // A stand-in with no roots, so only the passed certificate could vouch for the server.
         let authority = Authority::new();
-        let leaf = Authority::new().mint("localhost");
-        let platform = store(&[authority.der()]);
+        let leaf = authority.mint("localhost");
         let (address, served) = serve(&leaf, None).await;
         let client = standing_on(
             Trust::Platform,
-            &[leaf.certificate.der().clone()],
-            &platform,
+            &[authority.der()],
+            &rustls::RootCertStore::empty(),
         );
         assert_refused(&client, address, served).await;
+    }
+
+    #[tokio::test]
+    async fn the_same_certificate_is_trusted_under_platform_and_certificates() {
+        let authority = Authority::new();
+        let leaf = authority.mint("localhost");
+        let (address, served) = serve(&leaf, None).await;
+        let client = standing_on(
+            Trust::PlatformAndCertificates,
+            &[authority.der()],
+            &rustls::RootCertStore::empty(),
+        );
+        let (status, group) = tokio::join!(get(&client, address), served);
+        assert_eq!(status.expect("the passed certificate is trusted"), 200);
+        assert_eq!(group.expect("handshake completes"), HYBRID);
     }
 
     #[test]
@@ -530,14 +629,25 @@ mod tests {
             Identity::from_pem(key_only.as_bytes()).is_err(),
             "no certificate"
         );
-        assert!(
-            Identity::from_pem(
-                b"-----BEGIN CERTIFICATE REQUEST-----\nMA==\n-----END CERTIFICATE REQUEST-----\n"
-            )
-            .is_err(),
-            "another section kind"
+        let other_section = Identity::from_pem(
+            b"-----BEGIN CERTIFICATE REQUEST-----\nMA==\n-----END CERTIFICATE REQUEST-----\n",
+        )
+        .expect_err("another section kind");
+        assert_eq!(
+            other_section,
+            "identity PEM file holds a section that is neither a certificate nor a private key"
         );
         assert!(Identity::from_pem(b"not pem").is_err(), "not PEM");
+    }
+
+    #[test]
+    fn a_pem_section_whose_label_is_not_recognised_is_skipped() {
+        let authority = Authority::new();
+        let leaf = authority.mint("client");
+        let mut pem = b"-----BEGIN NOT A RECOGNISED SECTION-----\nMA==\n-----END NOT A RECOGNISED SECTION-----\n".to_vec();
+        pem.extend_from_slice(&leaf.identity_pem());
+        let identity = Identity::from_pem(&pem).expect("the section is skipped");
+        assert_eq!(identity.certificates, [leaf.certificate.der().clone()]);
     }
 
     #[test]
