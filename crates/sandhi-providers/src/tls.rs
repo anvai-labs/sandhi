@@ -71,8 +71,9 @@ impl Identity {
     /// Parse a PEM file that holds a certificate chain and one private key.
     ///
     /// This accepts what reqwest's `Identity::from_pem` accepted on Sandhi's behalf:
-    /// CERTIFICATE sections in order, and the last private key of any of the three kinds. Any
-    /// other section, a file without a certificate or one without a key is refused.
+    /// CERTIFICATE sections in order, and the last private key of any of the three kinds. A
+    /// section of any other recognised kind, a file without a certificate or one without a key
+    /// is refused. A section whose label is not recognised is skipped.
     pub fn from_pem(pem: &[u8]) -> Result<Self, String> {
         let mut certificates = Vec::new();
         let mut keys = Vec::new();
@@ -493,6 +494,19 @@ mod tests {
         assert_eq!(error, "zero valid certificates found in native root store");
     }
 
+    #[test]
+    fn load_errors_are_reported_when_no_native_certificate_is_usable() {
+        let mut unusable = native(&[CertificateDer::from(vec![1, 2, 3])]);
+        unusable.errors.push(rustls_native_certs::Error {
+            context: "reading the native store",
+            kind: rustls_native_certs::ErrorKind::Os(Box::new(std::io::Error::other(
+                "store unavailable",
+            ))),
+        });
+        let error = roots_over(|| unusable).expect_err("no usable native certificate");
+        assert_eq!(error, "reading the native store: store unavailable");
+    }
+
     #[tokio::test]
     async fn a_scoped_ca_client_negotiates_the_hybrid_post_quantum_group() {
         let authority = Authority::new();
@@ -624,6 +638,16 @@ mod tests {
             "identity PEM file holds a section that is neither a certificate nor a private key"
         );
         assert!(Identity::from_pem(b"not pem").is_err(), "not PEM");
+    }
+
+    #[test]
+    fn a_pem_section_whose_label_is_not_recognised_is_skipped() {
+        let authority = Authority::new();
+        let leaf = authority.mint("client");
+        let mut pem = b"-----BEGIN NOT A RECOGNISED SECTION-----\nMA==\n-----END NOT A RECOGNISED SECTION-----\n".to_vec();
+        pem.extend_from_slice(&leaf.identity_pem());
+        let identity = Identity::from_pem(&pem).expect("the section is skipped");
+        assert_eq!(identity.certificates, [leaf.certificate.der().clone()]);
     }
 
     #[test]
