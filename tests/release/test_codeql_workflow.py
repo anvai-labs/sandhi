@@ -5,7 +5,7 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[2]
-EXPECTED_CODEQL_SHA = "33d7b85da1a04171e211befe2c739303b9a4c066"
+EXPECTED_CODEQL_SHA = "536ab0cf61cdc964bbc218ac93b5274e7c297b2c"
 
 
 def test_codeql_actions_use_one_valid_immutable_pin():

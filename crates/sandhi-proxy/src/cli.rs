@@ -716,6 +716,11 @@ fn fill_secret_from_stdin(mut command: Command) -> Command {
 
 fn execute(req: &AdminRequest, token: Option<&str>) -> Result<Value, String> {
     let client = reqwest::blocking::Client::builder()
+        // Sandhi's TLS configuration (see `sandhi_providers::tls`).
+        .use_preconfigured_tls(
+            sandhi_providers::tls::platform_client_config()
+                .map_err(|e| format!("http client: {e}"))?,
+        )
         // Redirects must not forward the admin bearer token to an unrelated host
         // (same policy as execute_diagnostic below).
         .redirect(reqwest::redirect::Policy::none())
@@ -785,6 +790,11 @@ fn read_diagnostic_response(reader: impl Read) -> Result<Value, &'static str> {
 
 fn execute_diagnostic(req: &AdminRequest, token: Option<&str>) -> Result<Value, &'static str> {
     let client = reqwest::blocking::Client::builder()
+        // Sandhi's TLS configuration (see `sandhi_providers::tls`).
+        .use_preconfigured_tls(
+            sandhi_providers::tls::platform_client_config()
+                .map_err(|_| "could not initialize diagnostic client")?,
+        )
         // Redirects must not forward the selector to an unrelated endpoint.
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(30))
@@ -1038,6 +1048,12 @@ fn print_json(value: &Value) {
 // Silence the unused-import lint for `admin` when only the types are referenced indirectly.
 #[allow(unused_imports)]
 use admin as _;
+
+/// The ClientHello reader the library's tests use. This file is a module of the binaries,
+/// which cannot see the library's test-only items, so the same source is compiled here.
+#[cfg(test)]
+#[path = "client_hello.rs"]
+mod client_hello;
 
 #[cfg(test)]
 mod tests {
@@ -1500,5 +1516,41 @@ mod tests {
             Command::Usage { by, .. } => assert_eq!(by, "provider"),
             _ => panic!("expected Usage command"),
         }
+    }
+
+    /// `execute` builds the admin client itself. Read the first ClientHello it sends.
+    #[test]
+    fn the_admin_client_offers_the_hybrid_post_quantum_group_first() {
+        use super::client_hello::{
+            assert_hybrid_first, join_reader, offered_key_shares_on_a_thread,
+        };
+
+        let (address, reader) = offered_key_shares_on_a_thread();
+        let request = AdminRequest {
+            method: "GET",
+            path: format!("https://{address}/admin"),
+            body: None,
+        };
+        // The listener closes without a handshake, so the request fails. The offer is what
+        // is under test.
+        assert!(execute(&request, None).is_err());
+        assert_hybrid_first(&join_reader(reader));
+    }
+
+    /// `execute_diagnostic` builds its own client. Read its first ClientHello.
+    #[test]
+    fn the_diagnostic_client_offers_the_hybrid_post_quantum_group_first() {
+        use super::client_hello::{
+            assert_hybrid_first, join_reader, offered_key_shares_on_a_thread,
+        };
+
+        let (address, reader) = offered_key_shares_on_a_thread();
+        let request = AdminRequest {
+            method: "POST",
+            path: format!("https://{address}/diagnose"),
+            body: Some("{}".to_string()),
+        };
+        assert!(execute_diagnostic(&request, None).is_err());
+        assert_hybrid_first(&join_reader(reader));
     }
 }

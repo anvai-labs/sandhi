@@ -54,6 +54,27 @@ fn state_with(
 const TEST_TLS_CERT: &[u8] = include_bytes!("fixtures/tls/localhost-cert.pem");
 const TEST_TLS_KEY: &[u8] = include_bytes!("fixtures/tls/localhost-key.pem");
 
+/// A client that trusts exactly `certificate`, through Sandhi's TLS configuration.
+/// `reqwest::Client::new()` has no provider to fall back to in this dependency graph.
+fn tls_client_trusting(certificate: &'static [u8]) -> reqwest::Client {
+    use rustls::pki_types::pem::PemObject;
+    let anchors: Vec<rustls::pki_types::CertificateDer<'static>> =
+        rustls::pki_types::CertificateDer::pem_slice_iter(certificate)
+            .collect::<Result<Vec<_>, _>>()
+            .expect("the fixture certificate parses");
+    reqwest::Client::builder()
+        .use_preconfigured_tls(
+            sandhi_providers::tls::client_config(
+                sandhi_providers::tls::Trust::Certificates,
+                &anchors,
+                None,
+            )
+            .expect("the configuration builds"),
+        )
+        .build()
+        .expect("the client builds")
+}
+
 /// TD-0017 P1: TLS wraps the listener, not the application. A normal request
 /// and a complete metered SSE response must therefore retain their existing
 /// status, bytes, and accounting semantics over HTTPS.
@@ -103,11 +124,7 @@ async fn tls_listener_serves_full_requests_and_complete_sse_streams() {
         tls,
     ));
 
-    let root = reqwest::Certificate::from_pem(TEST_TLS_CERT).unwrap();
-    let client = reqwest::Client::builder()
-        .add_root_certificate(root)
-        .build()
-        .unwrap();
+    let client = tls_client_trusting(TEST_TLS_CERT);
     let health_url = format!("https://{addr}/healthz");
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
@@ -220,11 +237,7 @@ async fn dual_scheme_listeners_share_admission_and_meter_identically() {
         tls,
     ));
 
-    let root = reqwest::Certificate::from_pem(TEST_TLS_CERT).unwrap();
-    let client = reqwest::Client::builder()
-        .add_root_certificate(root)
-        .build()
-        .unwrap();
+    let client = tls_client_trusting(TEST_TLS_CERT);
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
     // A silent PLAINTEXT connection is admitted and holds the sole slot…
@@ -3752,7 +3765,7 @@ async fn open_streams_hold_admission_slots_until_the_body_completes() {
         std::time::Duration::from_secs(5),
     ));
 
-    let client = reqwest::Client::new();
+    let client = sandhi_providers::tls::platform_client();
     let url = format!("http://{addr}/v1/chat/completions");
     let body = serde_json::json!({
         "model": "gpt-4o",
@@ -3903,7 +3916,7 @@ async fn translation_plane_streams_hold_admission_slots_too() {
         std::time::Duration::from_secs(1),
     ));
 
-    let client = reqwest::Client::new();
+    let client = sandhi_providers::tls::platform_client();
     let url = format!("http://{addr}/v1/messages");
     let body = serde_json::json!({
         "model": "claude-x",
@@ -4096,7 +4109,12 @@ async fn serve_with_limits(
         grace,
     ));
     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-    (addr, reqwest::Client::new(), server, shutdown_tx)
+    (
+        addr,
+        sandhi_providers::tls::platform_client(),
+        server,
+        shutdown_tx,
+    )
 }
 
 /// A shed connection ends as EOF (clean close) or ECONNRESET (close with the
@@ -4165,7 +4183,7 @@ async fn connection_cap_sheds_new_connections_and_recovers_on_close() {
     );
 
     // TD-0014 D6: the shed is observable — one connection was refused by the cap.
-    let metrics = reqwest::Client::new()
+    let metrics = sandhi_providers::tls::platform_client()
         .get(format!("http://{addr}/metrics"))
         .send()
         .await

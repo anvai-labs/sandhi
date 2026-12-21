@@ -17,6 +17,34 @@ the source version. See
 [RELEASING.md](RELEASING.md). PyPI/npm use trusted publishing; crates reuse the existing token.
 A partly published release remains incomplete even when some artifacts are available.
 
+## [0.28.0] — Source candidate, 2026-12-20
+
+### Security
+
+- TLS offers a hybrid post-quantum key exchange. Sandhi's rustls crypto provider moves from
+  `ring` to `aws-lc-rs`, together with rustls 0.23.46 → 0.23.49 (0.23.47 fixes a further case
+  of GHSA-2mjx-qc3c-rqvc; the proxy never enables early data). The provider's first
+  key-exchange group is `X25519MLKEM768`, X25519 combined with ML-KEM:
+  - Outbound connections offer it first. A peer without it picks one of the classical
+    groups offered after it (P-384, X25519 or P-256). All eight provider endpoints measured
+    on 2026-12-20 negotiated the hybrid group.
+  - The opt-in TLS listener negotiates it when the client offers it, and otherwise the best
+    classical group the client lists (P-384 before X25519 or P-256), whichever key share the
+    client sent. A client that sends only an X25519 key share but lists P-384 gets one
+    HelloRetryRequest per new connection (one extra round trip).
+  - Certificate and token signatures are unchanged. See
+    [ADR-0051](docs/adr/0051-hybrid-post-quantum-key-exchange-through-one-tls-provider.md).
+  - Building from source now needs a C compiler.
+  - Rust callers of `sandhi-providers`: `reqwest::Client::new()` and a bare `Client::builder()`
+    no longer work in the same dependency graph. Use `sandhi_providers::tls::platform_client()`,
+    and pass trust anchors and client certificates through `sandhi_providers::tls` instead of
+    reqwest's builder options.
+  - Sandhi's clients advertise HTTP/1.1 only, as Sandhi's own builds did. A downstream
+    binary that enables reqwest's `http2` feature no longer has them offer `h2`.
+  - The certificate verifier accepts a superset of what `ring` accepted: everything that
+    verified before still verifies, and a peer chain may now also be signed with ECDSA
+    P-256 or P-384 over SHA-512, with P-521 or with ML-DSA.
+
 ## [0.27.2] — Source candidate, 2026-12-19
 
 ### Fixed

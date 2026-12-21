@@ -459,17 +459,20 @@ impl Oidc {
     }
     pub async fn new(config: Config) -> Result<Self, String> {
         config.validate()?;
-        let mut builder = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .user_agent(concat!("sandhi-oidc/", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::none())
             // One total deadline includes DNS, connection, TLS and response reads.
             // A shorter connection cap rejected valid macOS .local DNS resolution.
             .timeout(Duration::from_secs(10));
+        // A named CA joins the platform trust; it does not replace it.
+        let mut certificates: Vec<rustls::pki_types::CertificateDer<'static>> = Vec::new();
         if let Some(path) = &config.ca_file {
+            use rustls::pki_types::pem::PemObject;
             let pem = std::fs::read(path).map_err(|_| "cannot read OIDC public CA")?;
-            builder = builder.add_root_certificate(
-                reqwest::Certificate::from_pem(&pem).map_err(|_| "invalid OIDC public CA")?,
-            );
+            certificates = rustls::pki_types::CertificateDer::pem_slice_iter(&pem)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| "invalid OIDC public CA")?;
         }
         let secret = config
             .client_secret_env
@@ -487,9 +490,19 @@ impl Oidc {
             userinfo_url: None,
             introspection_client_auth: false,
             config,
-            http: builder
-                .build()
-                .map_err(|_| "cannot build OIDC HTTPS client")?,
+            http: {
+                // Sandhi's TLS configuration (see `sandhi_providers::tls`).
+                let tls = sandhi_providers::tls::client_config(
+                    sandhi_providers::tls::Trust::platform_and(&certificates),
+                    &certificates,
+                    None,
+                )
+                .map_err(|_| "cannot build OIDC HTTPS client")?;
+                builder
+                    .use_preconfigured_tls(tls)
+                    .build()
+                    .map_err(|_| "cannot build OIDC HTTPS client")?
+            },
             secret,
             sessions: Mutex::new(Sessions {
                 pending: HashMap::new(),

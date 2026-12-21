@@ -129,6 +129,12 @@ validate its intended registry permissions and expiry privately; a missing or
 rejected credential stops publication. PyPI and npm use the workflow's trusted
 publishing bindings rather than a substituted upload token.
 
+The crates token was rotated on 2026-12-21 after the previous one stopped authenticating: the
+v0.27.1 and v0.27.2 release runs each failed at crates.io with `403 Forbidden`. Re-running the
+failed jobs of the v0.27.2 release run with the rotated token published all five crates; v0.27.1
+was never published there. The rotated token is scoped to `publish-new` and `publish-update` and
+expires on 2027-12-21, so rotate it before that date.
+
 A repository-scoped credential can be requested by other same-repository workflows.
 Exposing it only in this workflow's upload step does not make it environment-scoped.
 The retired manual publisher is not an alternative release entry point.

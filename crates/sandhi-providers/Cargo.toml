@@ -9,12 +9,27 @@ rust-version.workspace = true
 
 [dependencies]
 tracing = "0.1"
-sandhi-core = { path = "../sandhi-core", version = "0.27.2" }
+sandhi-core = { path = "../sandhi-core", version = "0.28.0" }
 time = { version = "0.3", features = ["formatting"] }
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "rustls-tls-native-roots"] }
+# Outbound HTTPS. reqwest 0.12 takes whichever crypto provider the embedding application
+# installed process-wide and otherwise falls back to `ring`, which has no post-quantum key
+# exchange. Sandhi therefore builds the TLS configuration itself (`src/tls.rs`) and hands it
+# to reqwest; the feature below only enables reqwest's rustls connector. The configuration
+# names the `aws-lc-rs` provider, which leaves exactly one rustls provider in the
+# dependency graph (`ring` remains only as `rcgen`'s dependency, and `rcgen` is test-only).
+# Its key-exchange groups, in order, are the hybrid post-quantum `X25519MLKEM768`, then P-384,
+# X25519 and P-256 (ADR-0051).
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-manual-roots-no-provider"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+# `aws-lc-sys` needs the NASM assembler on Windows x86-64 unless its prebuilt NASM objects are
+# enabled, and the release runners do not ship NASM. Declared for that feature only; rustls
+# brings the crate in.
+aws-lc-rs = { version = "1", default-features = false, features = ["prebuilt-nasm"] }
+rustls-native-certs = "0.8"
+webpki-roots = "1"
 futures-core = "0.3"
 futures-util = "0.3"
 async-stream = "0.3"
@@ -25,8 +40,12 @@ getrandom = "0.2"
 libc = "0.2"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util", "net", "io-util"] }
 wiremock = "0.6"
+# `tls.rs` tests stand up a local TLS server and mint a test certificate authority at run
+# time, so no key material is committed. Test-only.
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
+rcgen = "0.13"
 # TD-0001 W2 differential oracle (ADR-0003 §3): typify generates an independent deserializer
 # from a byte-pinned provider schema; test-only, never linked into the shipped crate/bindings.
 typify = "0.7"
