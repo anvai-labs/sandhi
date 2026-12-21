@@ -65,6 +65,15 @@ authentication failures and server errors stop verification or upload. A package
 presence does not establish installability, provenance or the correctness of its
 current trusted-publisher configuration.
 
+Each npm tarball is downloaded and checked against the digest the registry advertises.
+The registry can serve a version's metadata before its files: npm returns from a
+publish while the registry is still processing the package and warns that it "may take
+a few minutes to become available". For v0.28.0 a platform package's metadata was
+itself still missing when the verifier gave up after about 100 seconds, and the main
+package's metadata was served while its tarball still answered 404. Retries therefore
+run for up to ten minutes by default, inside the release job's fifteen-minute
+timeout, and npm is verified last so the other targets are diagnosed first.
+
 The release suite exercises authorization substitutions, moved tags, wrong CI
 provenance, missing artifacts, malformed metadata, packing, retry integrity and
 binary smoke failures. Run it without registry writes:
