@@ -137,6 +137,10 @@ pub fn platform_client() -> reqwest::Client {
 }
 
 /// The anchors for one client. `platform` supplies the platform store.
+///
+/// A certificate named for one client is trusted by that client alone: [`Trust::Certificates`]
+/// replaces the platform store with the named certificates, [`Trust::Platform`] takes the
+/// platform store as it is, and [`Trust::PlatformAndCertificates`] adds them to it.
 fn anchors(
     trust: Trust,
     certificates: &[CertificateDer<'static>],
@@ -144,7 +148,8 @@ fn anchors(
 ) -> Result<rustls::RootCertStore, String> {
     let mut roots = match trust {
         Trust::Certificates => rustls::RootCertStore::empty(),
-        Trust::Platform | Trust::PlatformAndCertificates => platform()?,
+        Trust::Platform => return platform(),
+        Trust::PlatformAndCertificates => platform()?,
     };
     for certificate in certificates {
         roots
@@ -479,16 +484,31 @@ mod tests {
 
     #[tokio::test]
     async fn platform_trust_ignores_certificates_passed_with_it() {
+        // A stand-in with no roots, so only the passed certificate could vouch for the server.
         let authority = Authority::new();
-        let leaf = Authority::new().mint("localhost");
-        let platform = store(&[authority.der()]);
+        let leaf = authority.mint("localhost");
         let (address, served) = serve(&leaf, None).await;
         let client = standing_on(
             Trust::Platform,
-            &[leaf.certificate.der().clone()],
-            &platform,
+            &[authority.der()],
+            &rustls::RootCertStore::empty(),
         );
         assert_refused(&client, address, served).await;
+    }
+
+    #[tokio::test]
+    async fn the_same_certificate_is_trusted_under_platform_and_certificates() {
+        let authority = Authority::new();
+        let leaf = authority.mint("localhost");
+        let (address, served) = serve(&leaf, None).await;
+        let client = standing_on(
+            Trust::PlatformAndCertificates,
+            &[authority.der()],
+            &rustls::RootCertStore::empty(),
+        );
+        let (status, group) = tokio::join!(get(&client, address), served);
+        assert_eq!(status.expect("the passed certificate is trusted"), 200);
+        assert_eq!(group.expect("handshake completes"), HYBRID);
     }
 
     #[test]
