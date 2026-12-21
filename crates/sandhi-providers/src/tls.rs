@@ -85,7 +85,12 @@ impl Identity {
                 SectionKind::PrivateKey => keys.push(PrivateKeyDer::Pkcs8(data.into())),
                 SectionKind::RsaPrivateKey => keys.push(PrivateKeyDer::Pkcs1(data.into())),
                 SectionKind::EcPrivateKey => keys.push(PrivateKeyDer::Sec1(data.into())),
-                _ => return Err("identity PEM file holds no valid certificate".to_string()),
+                _ => {
+                    return Err(
+                        "identity PEM file holds a section that is neither a certificate nor a private key"
+                            .to_string(),
+                    )
+                }
             }
         }
         match (keys.pop(), certificates.is_empty()) {
@@ -610,12 +615,13 @@ mod tests {
             Identity::from_pem(key_only.as_bytes()).is_err(),
             "no certificate"
         );
-        assert!(
-            Identity::from_pem(
-                b"-----BEGIN CERTIFICATE REQUEST-----\nMA==\n-----END CERTIFICATE REQUEST-----\n"
-            )
-            .is_err(),
-            "another section kind"
+        let other_section = Identity::from_pem(
+            b"-----BEGIN CERTIFICATE REQUEST-----\nMA==\n-----END CERTIFICATE REQUEST-----\n",
+        )
+        .expect_err("another section kind");
+        assert_eq!(
+            other_section,
+            "identity PEM file holds a section that is neither a certificate nor a private key"
         );
         assert!(Identity::from_pem(b"not pem").is_err(), "not PEM");
     }
