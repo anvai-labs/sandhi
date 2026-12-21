@@ -4261,7 +4261,7 @@ async fn slowloris_connections_are_closed_after_the_header_read_timeout() {
 
 /// Adversarial-review finding 2 regression (#169): after the grace deadline the
 /// serve future must NOT leave hung streams attached — the upstream must see
-/// the connection close and the gauge must return to zero.
+/// the connection close. This test does not check the connection gauge.
 #[tokio::test]
 async fn drain_at_grace_expiry_actually_closes_hung_connections() {
     let (upstream, upstream_closed) = hanging_sse_upstream_watch().await;
@@ -4297,13 +4297,19 @@ async fn drain_at_grace_expiry_actually_closes_hung_connections() {
         panic!("serve failed: {error}");
     }
 
-    // The point of the test: the hung connection did not outlive the deadline.
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    assert!(
-        upstream_closed.load(std::sync::atomic::Ordering::SeqCst),
-        "the upstream connection must be closed once the grace deadline passes — \
-         a detached task kept it (and its slot, lease and gauge) alive"
-    );
+    // The point of the test: the hung connection did not outlive the deadline. The upstream
+    // task notices the close asynchronously, so wait for it to run instead of for a fixed
+    // interval: under load 500 ms was not always enough, and the test failed without the
+    // connection having outlived anything.
+    let settle_by = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !upstream_closed.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(
+            tokio::time::Instant::now() < settle_by,
+            "the upstream connection must be closed once the grace deadline passes — \
+             a detached task kept it (and its slot, lease and gauge) alive"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     holder.abort();
 }
 
