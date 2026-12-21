@@ -2196,6 +2196,8 @@ impl TokioWebhookSender {
     pub(crate) fn new() -> Option<Self> {
         let handle = tokio::runtime::Handle::try_current().ok()?;
         let client = reqwest::Client::builder()
+            // Sandhi's TLS configuration (see `sandhi_providers::tls`).
+            .use_preconfigured_tls(sandhi_providers::tls::platform_client_config().ok()?)
             // Never follow redirects: the alert payload would be re-POSTed to
             // whatever host the 30x Location names (best-effort delivery means
             // a redirect failure is dropped, not retried elsewhere).
@@ -3595,5 +3597,38 @@ mod usage_window_tests {
         )
         .unwrap();
         assert_eq!((to - from).whole_days(), 366);
+    }
+}
+
+#[cfg(test)]
+mod webhook_tls_tests {
+    use super::{Alert, TokioWebhookSender, WebhookSender};
+
+    /// `TokioWebhookSender::new` builds the webhook client. Read its first ClientHello.
+    #[tokio::test]
+    async fn the_webhook_client_offers_the_hybrid_post_quantum_group_first() {
+        use crate::client_hello::{assert_hybrid_first, offered_key_shares};
+
+        let (address, offered) = offered_key_shares().await;
+        let sender = TokioWebhookSender::new().expect("inside a runtime");
+        sender.send(
+            &format!("https://{address}/hook"),
+            &Alert {
+                rule_id: "rule".into(),
+                scope: "scope".into(),
+                threshold_pct: 50,
+                spent: 1,
+                limit: 2,
+                pct: 50,
+                message: "synthetic".into(),
+                fired_at: "2026-12-20T00:00:00Z".into(),
+            },
+        );
+        // The webhook is best effort and its failure is only logged. The offer is what is
+        // under test.
+        let offered = tokio::time::timeout(std::time::Duration::from_secs(10), offered)
+            .await
+            .expect("the webhook client must send a ClientHello");
+        assert_hybrid_first(&offered);
     }
 }

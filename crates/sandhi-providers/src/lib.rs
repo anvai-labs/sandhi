@@ -32,6 +32,8 @@ mod buffered_fidelity;
 mod cache_policy;
 mod cache_read;
 mod chat_projection;
+#[cfg(test)]
+mod client_hello;
 mod responses_projection;
 pub use cache_policy::contains_native_cache_controls;
 pub mod catalog;
@@ -54,6 +56,7 @@ pub use peer::GatewayFailure;
 pub mod raw;
 pub mod resilience;
 pub mod thinking;
+pub mod tls;
 pub mod token_estimate;
 pub mod typed;
 pub use anthropic::{Anthropic, AnthropicAuthScheme};
@@ -129,6 +132,12 @@ pub(crate) fn client_with_connect_timeout(per_endpoint_secs: Option<f64>) -> req
         })
         .unwrap_or(10.0);
     reqwest::Client::builder()
+        // Sandhi's TLS configuration: the post-quantum provider and the platform trust
+        // store. See `tls.rs` for why reqwest does not choose the provider itself.
+        .use_preconfigured_tls(
+            crate::tls::platform_client_config()
+                .expect("provider HTTP client with platform trust must be constructible"),
+        )
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs_f64(secs.clamp(0.001, 600.0)))
         .user_agent(concat!("sandhi/", env!("CARGO_PKG_VERSION")))
@@ -142,7 +151,7 @@ pub(crate) fn client_with_connect_timeout(per_endpoint_secs: Option<f64>) -> req
 /// rotation and silently switch trust anchors after validation.
 #[derive(Debug, Clone)]
 pub(crate) struct ValidatedCaFile {
-    certificates: std::sync::Arc<Vec<reqwest::tls::Certificate>>,
+    certificates: std::sync::Arc<Vec<rustls::pki_types::CertificateDer<'static>>>,
 }
 
 fn is_exact_der_sequence(bytes: &[u8]) -> bool {
@@ -251,16 +260,21 @@ impl ValidatedCaFile {
         // DER is recognized structurally before text scanning: a certificate subject or
         // extension can legally contain a PEM-looking ASCII string. Exact certificate
         // blocks select PEM so preambules remain valid without misclassifying DER.
-        let certificates = if is_exact_der_sequence(&bytes) {
-            vec![reqwest::tls::Certificate::from_der(&bytes)
-                .map_err(|error| format!("ca_file is not a valid DER certificate: {error}"))?]
-        } else if contains_pem_certificate_block(&bytes) {
-            reqwest::tls::Certificate::from_pem_bundle(&bytes).map_err(|error| {
-                format!("ca_file is not a valid PEM certificate bundle: {error}")
-            })?
-        } else {
-            return Err("ca_file is not a PEM or DER certificate".into());
-        };
+        // Parsing only decodes. Whether each anchor is a usable certificate is checked
+        // when the client is built, as it was when reqwest added them to its root store.
+        use rustls::pki_types::pem::PemObject;
+        let certificates: Vec<rustls::pki_types::CertificateDer<'static>> =
+            if is_exact_der_sequence(&bytes) {
+                vec![rustls::pki_types::CertificateDer::from(bytes.clone())]
+            } else if contains_pem_certificate_block(&bytes) {
+                rustls::pki_types::CertificateDer::pem_slice_iter(&bytes)
+                    .collect::<Result<_, _>>()
+                    .map_err(|error| {
+                        format!("ca_file is not a valid PEM certificate bundle: {error}")
+                    })?
+            } else {
+                return Err("ca_file is not a PEM or DER certificate".into());
+            };
         if certificates.is_empty() {
             return Err("ca_file contains no certificates".into());
         }
@@ -284,19 +298,19 @@ pub(crate) fn client_with_validated_ca_file(
                 .filter(|v| v.is_finite())
         })
         .unwrap_or(10.0);
-    let mut builder = reqwest::Client::builder()
+    // `Trust::Certificates` is what makes two handles with different bundles isolated: the
+    // anchors are all the client trusts, with nothing added from the platform store.
+    let scoped = "provider HTTP client with scoped CA could not be constructed";
+    let configuration =
+        crate::tls::client_config(crate::tls::Trust::Certificates, &ca_file.certificates, None)
+            .map_err(|error| format!("{scoped}: {error}"))?;
+    reqwest::Client::builder()
+        .use_preconfigured_tls(configuration)
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs_f64(secs.clamp(0.001, 600.0)))
         .user_agent(concat!("sandhi/", env!("CARGO_PKG_VERSION")))
-        // Explicit trust is a replacement, not an addition to the process trust
-        // store. This is what makes two handles with different bundles isolated.
-        .tls_built_in_root_certs(false);
-    for certificate in ca_file.certificates.iter().cloned() {
-        builder = builder.add_root_certificate(certificate);
-    }
-    builder.build().map_err(|error| {
-        format!("provider HTTP client with scoped CA could not be constructed: {error}")
-    })
+        .build()
+        .map_err(|error| format!("{scoped}: {error}"))
 }
 
 /// AWS Bedrock — the usage parser is [`sandhi_core::usage::parse_bedrock_usage`]. Native

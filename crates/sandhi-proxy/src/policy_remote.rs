@@ -123,8 +123,9 @@ fn private_file(path: &Path, limit: usize) -> Result<Vec<u8>, EvaluationError> {
 struct Prepared {
     url: Url,
     auth: HeaderValue,
-    ca: Option<reqwest::Certificate>,
-    identity: Option<reqwest::Identity>,
+    /// Exactly one anchor; loading rejects any other count.
+    ca: Vec<rustls::pki_types::CertificateDer<'static>>,
+    identity: Option<sandhi_providers::tls::Identity>,
 }
 impl Prepared {
     fn new(e: &Endpoint, name: &str) -> Result<Self, EvaluationError> {
@@ -168,46 +169,54 @@ impl Prepared {
                 if !p.is_absolute() {
                     return Err(EvaluationError);
                 }
-                let mut certificates = reqwest::Certificate::from_pem_bundle(
-                    &crate::policy_workers::read_bounded(p, 65536)?,
-                )
-                .map_err(|_| EvaluationError)?;
+                use rustls::pki_types::pem::PemObject;
+                let certificates: Vec<rustls::pki_types::CertificateDer<'static>> =
+                    rustls::pki_types::CertificateDer::pem_slice_iter(
+                        &crate::policy_workers::read_bounded(p, 65536)?,
+                    )
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| EvaluationError)?;
                 if certificates.len() != 1 {
                     return Err(EvaluationError);
                 }
-                certificates.pop().ok_or(EvaluationError)
+                Ok(certificates)
             })
             .transpose()?;
         let identity = e
             .identity_file
             .as_ref()
             .map(|p| {
-                reqwest::Identity::from_pem(&private_file(p, 65536)?).map_err(|_| EvaluationError)
+                sandhi_providers::tls::Identity::from_pem(&private_file(p, 65536)?)
+                    .map_err(|_| EvaluationError)
             })
             .transpose()?;
         Ok(Self {
             url,
             auth,
-            ca,
+            // No `ca_file` names no anchor.
+            ca: ca.unwrap_or_default(),
             identity,
         })
     }
     fn client(&self) -> Result<Client, EvaluationError> {
-        let mut b = Client::builder()
+        // A named CA joins the platform trust; it does not replace it.
+        let configuration = sandhi_providers::tls::client_config(
+            sandhi_providers::tls::Trust::platform_and(&self.ca),
+            &self.ca,
+            self.identity.as_ref(),
+        )
+        .map_err(|_| EvaluationError)?;
+        Client::builder()
+            .use_preconfigured_tls(configuration)
             .no_proxy()
             .retry(reqwest::retry::never())
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(2))
             .timeout(Duration::from_secs(2))
             .pool_max_idle_per_host(1)
-            .pool_idle_timeout(Duration::from_secs(30));
-        if let Some(ca) = &self.ca {
-            b = b.add_root_certificate(ca.clone());
-        }
-        if let Some(identity) = &self.identity {
-            b = b.identity(identity.clone());
-        }
-        b.build().map_err(|_| EvaluationError)
+            .pool_idle_timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|_| EvaluationError)
     }
 }
 struct Job {
@@ -457,5 +466,43 @@ impl ScoreBackend for Remote {
             return Ok(answer);
         }
         Err(EvaluationError)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Endpoint, Prepared};
+
+    /// `Prepared::client` builds the remote-policy HTTP client, which blocks. Read the
+    /// first ClientHello it sends.
+    #[cfg(unix)]
+    #[test]
+    fn the_remote_policy_client_offers_the_hybrid_post_quantum_group_first() {
+        use crate::client_hello::{
+            assert_hybrid_first, join_reader, offered_key_shares_on_a_thread,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let (address, reader) = offered_key_shares_on_a_thread();
+        let url = format!("https://{address}/");
+        let endpoint = Endpoint {
+            url: url.clone(),
+            auth_file: directory.path().join("token"),
+            ca_file: None,
+            identity_file: None,
+        };
+        // A credential file is accepted only when it is readable by its owner alone.
+        std::fs::write(&endpoint.auth_file, "t".repeat(64)).unwrap();
+        std::fs::set_permissions(&endpoint.auth_file, std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+        let client = Prepared::new(&endpoint, "fixture")
+            .expect("the endpoint is valid")
+            .client()
+            .expect("the client builds");
+        // The listener closes without a handshake, so the request fails. The offer is what
+        // is under test.
+        assert!(client.get(url).send().is_err());
+        assert_hybrid_first(&join_reader(reader));
     }
 }
