@@ -19,6 +19,16 @@ A partly published release remains incomplete even when some artifacts are avail
 
 ## [0.28.1] — Source candidate, 2026-12-23
 
+### Added
+
+- Catalog descriptors for Z.AI `glm-5.3-flash` and `glm-5.4`: a 1M context window
+  with a 128K output limit, multimodal input and `reasoning_effort`
+  `low`/`high`/`max` (default `max`), per the vendor's model pages. Both are
+  reasoning-only — Z.AI documents `thinking.type` as supporting only `enabled` — so
+  `can_disable` stays false and a requested disable is refused instead of being
+  silently ignored upstream. Consumers can now admit an explicit `low` effort for
+  these models instead of running every turn at the default `max`.
+
 ### Fixed
 
 - Replies and streams from llama.cpp work on the typed path. Its server adds a `timings`

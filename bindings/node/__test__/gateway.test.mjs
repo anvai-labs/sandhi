@@ -654,6 +654,21 @@ test("catalog surface serves curated model data (TD-0004)", async () => {
     assert.equal(model.extensions.reasoning_effort_values, undefined);
     assert.equal(model.default_temperature, undefined);
   }
+  // Z.AI GLM-5.3-Flash and GLM-5.4: 1M context, 128K output, multimodal input,
+  // reasoning-only (docs.z.ai: "thinking.type only supports enabled").
+  const zai = JSON.parse(providerModelsJson("zai"));
+  for (const id of ["glm-5.3-flash", "glm-5.4"]) {
+    const model = zai.find((entry) => entry.id === id);
+    assert.ok(model, id);
+    assert.equal(model.max_input_tokens, 1000000);
+    assert.equal(model.max_output_tokens, 131072);
+    assert.equal(model.capabilities.vision, true);
+    assert.equal(model.capabilities.reasoning, true);
+    // The sanitized projection omits a false `can_disable` entirely.
+    assert.equal(model.thinking.can_disable ?? false, false);
+    assert.deepEqual(model.thinking.effort.values, ["low", "high", "max"]);
+    assert.equal(model.thinking.effort.default, "max");
+  }
   // Aggregators stay empty (dynamic hosting catalogs — live discovery).
   assert.deepEqual(JSON.parse(providerModelsJson("openrouter")), []);
   // Self-hosted InferFlux: model ids are operator config server-side, never vendor facts.
