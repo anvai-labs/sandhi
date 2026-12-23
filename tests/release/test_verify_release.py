@@ -1,5 +1,6 @@
 """Read-only verifier contract; every network response is synthetic and deterministic."""
 
+import base64
 import contextlib
 import copy
 import hashlib
@@ -60,8 +61,13 @@ def fixtures():
             "version": {"crate": crate, "num": VERSION, "yanked": False}}
     for suffix in ("", "-linux-x64-gnu", "-darwin-arm64"):
         package = verify.NPM_PACKAGE + suffix
+        payload = ("synthetic npm tarball " + suffix).encode()
+        tarball = f"https://registry.npmjs.org/{package}/-/sandhi-{VERSION}.tgz"
+        # The registry publishes no tarball byte size: only a SHA-512 integrity and a SHA-1 shasum.
         record = {"name": package, "version": VERSION, "dist": {
-            "tarball": f"https://registry.npmjs.org/{package}/-/sandhi-{VERSION}.tgz", "unpackedSize": 100}}
+            "tarball": tarball, "unpackedSize": 100,
+            "shasum": hashlib.sha1(payload, usedforsecurity=False).hexdigest(),
+            "integrity": "sha512-" + base64.b64encode(hashlib.sha512(payload).digest()).decode()}}
         if not suffix:
             record["optionalDependencies"] = {verify.NPM_PACKAGE + "-" + platform: VERSION
                                                for platform in verify.NPM_PLATFORMS}
@@ -69,6 +75,7 @@ def fixtures():
             record.update(os=["linux" if suffix.startswith("-linux") else "darwin"],
                           cpu=["x64" if suffix.startswith("-linux") else "arm64"])
         routes[npm_url(package)] = record
+        routes[tarball] = payload
     assets = []
     for target in verify.BINARY_TARGETS:
         name = f"sandhi-proxy-v{VERSION}-{target}.tar.gz"
@@ -114,7 +121,7 @@ class VerifyReleaseTests(unittest.TestCase):
     def test_invalid_configuration_never_contacts_network(self):
         options = [("--targets", ""), ("--targets", "npm,npm"), ("--targets", "unknown"),
                    ("--repo", "https://example.com"), ("--repo", "owner/.."),
-                   ("--attempts", "0"), ("--attempts", "11"), ("--backoff-seconds", "nan"),
+                   ("--attempts", "0"), ("--attempts", "31"), ("--backoff-seconds", "nan"),
                    ("--timeout-seconds", "inf"), ("--deadline-seconds", "0"),
                    ("--pypi-platforms", "any"), ("--npm-platforms", "windows"),
                    ("--binary-targets", "unknown")]
@@ -131,7 +138,8 @@ class VerifyReleaseTests(unittest.TestCase):
     def test_complete_release_and_credential_isolation(self):
         output = []
         self.assertEqual(verify.main([VERSION, "--attempts", "1"], environ={}, client=self.client, emit=output.append), 0)
-        self.assertEqual(len(self.network.requests), 7 + len(verify.CRATES))
+        # PyPI, three npm version records and three npm tarballs, the GitHub release, two archives.
+        self.assertEqual(len(self.network.requests), 10 + len(verify.CRATES))
         for request, timeout in self.network.requests:
             self.assertGreater(timeout, 0)
             self.assertLessEqual(timeout, 20)
@@ -387,6 +395,130 @@ class VerifyReleaseTests(unittest.TestCase):
         for code, status in ((404, verify.Status.MISSING), (403, verify.Status.UNAVAILABLE), (503, verify.Status.UNAVAILABLE)):
             self.routes[url] = urllib.error.HTTPError(url, code, "private", {}, None)
             self.assertEqual(verify.check_npm(self.client, VERSION).status, status)
+
+    def npm_tarball_url(self, package=verify.NPM_PACKAGE):
+        return self.routes[npm_url(package)]["dist"]["tarball"]
+
+    def test_npm_tarballs_are_downloaded_and_match_the_advertised_digests(self):
+        result = verify.check_npm(self.client, VERSION)
+        self.assertEqual(result.status, verify.Status.OK)
+        self.assertIn("3 tarballs match the digests the registry advertises", result.reason)
+        requested = [request.full_url for request, _ in self.network.requests]
+        for suffix in ("", "-linux-x64-gnu", "-darwin-arm64"):
+            self.assertIn(self.npm_tarball_url(verify.NPM_PACKAGE + suffix), requested)
+
+    def test_npm_tarball_that_is_absent_or_corrupt_is_not_verified(self):
+        # During v0.28.0's release every publisher job succeeded, and minutes later the
+        # registry still served the main package's version record while its tarball answered
+        # 404. A metadata-only check passes on a package nobody can install yet.
+        platform = verify.NPM_PACKAGE + "-darwin-arm64"
+        for mode, status in (("absent", verify.Status.MISSING), ("unavailable", verify.Status.UNAVAILABLE),
+                             ("corrupt", verify.Status.INVALID), ("truncated", verify.Status.INVALID),
+                             ("empty", verify.Status.INVALID)):
+            with self.subTest(mode=mode):
+                self.routes.clear()
+                self.routes.update(fixtures())
+                url = self.npm_tarball_url(platform)
+                payload = self.routes[url]
+                if mode == "absent":
+                    self.routes[url] = urllib.error.HTTPError(url, 404, "private", {}, None)
+                elif mode == "unavailable":
+                    self.routes[url] = urllib.error.HTTPError(url, 503, "private", {}, None)
+                elif mode == "corrupt":
+                    self.routes[url] = b"a different tarball of the same length!!"
+                elif mode == "truncated":
+                    self.routes[url] = payload[:-4]
+                else:
+                    self.routes[url] = b""
+                result = verify.check_npm(self.client, VERSION)
+                self.assertEqual(result.status, status)
+                self.assertIn("darwin-arm64 tarball: ", result.reason)
+                self.assertNotIn("private", result.reason)
+
+    def test_npm_main_tarball_is_checked_before_any_platform(self):
+        # Root and platform packages become available at different times.
+        url = self.npm_tarball_url()
+        self.routes[url] = urllib.error.HTTPError(url, 404, "private", {}, None)
+        result = verify.check_npm(self.client, VERSION)
+        self.assertEqual((result.status, result.reason), (verify.Status.MISSING, "main package tarball: HTTP 404"))
+        self.routes[url] = b"not the package"
+        result = verify.check_npm(self.client, VERSION)
+        self.assertEqual((result.status, result.reason),
+                         (verify.Status.INVALID, "main package tarball: tarball SHA-512 does not match registry metadata"))
+
+    def test_npm_digest_metadata_is_required_and_integrity_decides(self):
+        platform = verify.NPM_PACKAGE + "-linux-x64-gnu"
+        for mode, status in (("shasum_only", verify.Status.OK), ("integrity_malformed", verify.Status.INVALID),
+                             ("integrity_empty", verify.Status.INVALID),
+                             ("integrity_not_a_string", verify.Status.INVALID),
+                             ("integrity_wrong_length", verify.Status.INVALID),
+                             ("integrity_overrides_matching_shasum", verify.Status.INVALID),
+                             ("neither", verify.Status.INVALID)):
+            with self.subTest(mode=mode):
+                self.routes.clear()
+                self.routes.update(fixtures())
+                dist = self.routes[npm_url(platform)]["dist"]
+                if mode == "shasum_only":
+                    del dist["integrity"]
+                elif mode == "integrity_malformed":
+                    dist["integrity"] = "sha384-abc"
+                elif mode == "integrity_empty":
+                    dist["integrity"] = ""
+                elif mode == "integrity_not_a_string":
+                    dist["integrity"] = 12345
+                elif mode == "integrity_wrong_length":
+                    dist["integrity"] = "sha512-" + base64.b64encode(b"short").decode()
+                elif mode == "integrity_overrides_matching_shasum":
+                    other = hashlib.sha512(b"another tarball").digest()
+                    dist["integrity"] = "sha512-" + base64.b64encode(other).decode()
+                else:
+                    del dist["integrity"], dist["shasum"]
+                self.assertEqual(verify.check_npm(self.client, VERSION).status, status)
+
+    def test_a_shasum_only_record_still_checks_the_tarball(self):
+        platform = verify.NPM_PACKAGE + "-linux-x64-gnu"
+        del self.routes[npm_url(platform)]["dist"]["integrity"]
+        self.assertEqual(verify.check_npm(self.client, VERSION).status, verify.Status.OK)
+        self.routes[self.npm_tarball_url(platform)] = b"replaced after publication"
+        result = verify.check_npm(self.client, VERSION)
+        self.assertEqual((result.status, result.reason),
+                         (verify.Status.INVALID, "linux-x64-gnu tarball: tarball SHA-1 does not match registry metadata"))
+
+    def test_default_retry_budget_covers_registry_processing_lag(self):
+        # npm returns from a publish while it still processes the package ("may take a few
+        # minutes"). For v0.28.0 the verifier gave up after about 100 seconds, and the
+        # registry served the missing package's record within a minute: about two and a
+        # half minutes after the publish returned. The old budget, six attempts twenty
+        # seconds apart, was shorter than that; this one must outlast the lags seen so
+        # far by a wide margin.
+        args = verify.parse_args([VERSION], {})
+        self.assertGreaterEqual((args.attempts - 1) * args.backoff_seconds, 480)
+        self.assertGreaterEqual(args.deadline_seconds, args.attempts * args.backoff_seconds)
+        calls, sleeps = [], []
+        def check():
+            calls.append(1)
+            return verify.Result(verify.Status.MISSING, "HTTP 404") if len(calls) <= 20 else verify.Result(verify.Status.OK, "served")
+        result = verify.with_retries(check, "fixture", self.client, attempts=args.attempts,
+                                     backoff=args.backoff_seconds, sleep=sleeps.append, emit=lambda _: None)
+        self.assertEqual(result.status, verify.Status.OK)
+        self.assertEqual(len(sleeps), 20)
+
+    def test_a_package_that_never_appears_is_waited_for_last(self):
+        # A ten-minute npm budget must not use up the shared deadline before the other
+        # targets are diagnosed. In v0.28.0's failed run npm gave up first and the GitHub
+        # archives were still verified; that has to remain true.
+        for suffix in ("", "-linux-x64-gnu", "-darwin-arm64"):
+            url = npm_url(verify.NPM_PACKAGE + suffix)
+            self.routes[url] = urllib.error.HTTPError(url, 404, "private", {}, None)
+        client = verify.Client(opener=self.network, deadline_seconds=60)
+        output = []
+        code = verify.main([VERSION, "--attempts", "2", "--backoff-seconds", "0"], environ={},
+                           client=client, emit=output.append, sleep=lambda _: None)
+        self.assertEqual(code, 1)
+        outcomes = [line for line in output if line.startswith(("OK ", "MISSING "))]
+        github = next(i for i, line in enumerate(outcomes) if line.startswith("OK GitHub archives"))
+        npm = next(i for i, line in enumerate(outcomes) if line.startswith("MISSING @anvailabs/sandhi"))
+        self.assertLess(github, npm)
 
     def test_github_required_archives_sizes_digests_and_origin(self):
         for mode in ("missing", "zero", "oversize", "size", "digest", "digest_format", "url", "duplicate", "draft", "prerelease", "tag", "state"):

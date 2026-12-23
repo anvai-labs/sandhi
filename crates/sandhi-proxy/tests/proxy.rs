@@ -75,6 +75,21 @@ fn tls_client_trusting(certificate: &'static [u8]) -> reqwest::Client {
         .expect("the client builds")
 }
 
+/// A loopback port for a server that binds its address itself.
+///
+/// Releasing a probed port before the server binds lets any other socket take it, and the
+/// server then fails with "address in use". On Linux two `SO_REUSEADDR` sockets may share an
+/// address until one of them listens, and the kernel never hands out a port that is already
+/// bound. So the returned socket keeps the port reserved while the server can still bind it.
+/// Other systems have different rules; there the port is released, as it always was.
+fn reserve_port() -> (std::net::SocketAddr, Option<tokio::net::TcpSocket>) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_reuseaddr(true).unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = socket.local_addr().unwrap();
+    (addr, cfg!(target_os = "linux").then_some(socket))
+}
+
 /// TD-0017 P1: TLS wraps the listener, not the application. A normal request
 /// and a complete metered SSE response must therefore retain their existing
 /// status, bytes, and accounting semantics over HTTPS.
@@ -109,9 +124,7 @@ async fn tls_listener_serves_full_requests_and_complete_sse_streams() {
     // health and streaming requests below can be admitted.
     state.max_connections = 1;
     let state = Arc::new(state);
-    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = probe.local_addr().unwrap();
-    drop(probe);
+    let (addr, _port) = reserve_port();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let tls = TlsConfig::from_pem(TEST_TLS_CERT, TEST_TLS_KEY).unwrap();
     let server = tokio::spawn(sandhi_proxy::serve_with_tls_shutdown_timeout(
@@ -218,12 +231,8 @@ async fn dual_scheme_listeners_share_admission_and_meter_identically() {
     // One process-wide slot: whichever listener admits first, the other sheds.
     state.max_connections = 1;
     let state = Arc::new(state);
-    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let tls_addr = probe.local_addr().unwrap();
-    drop(probe);
-    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let http_addr = probe.local_addr().unwrap();
-    drop(probe);
+    let (tls_addr, _tls_port) = reserve_port();
+    let (http_addr, _http_port) = reserve_port();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let tls = TlsConfig::from_pem(TEST_TLS_CERT, TEST_TLS_KEY).unwrap();
     let server = tokio::spawn(sandhi_proxy::serve_with_http_and_tls_shutdown_timeout(
@@ -3675,6 +3684,16 @@ async fn a_settle_above_the_ceiling_is_recorded_in_full_and_counted() {
 // TD-0014 P2 (gap G02): open streams hold admission slots until the BODY ends.
 // ---------------------------------------------------------------------------
 
+/// Wait until a streaming client has read its first chunk, so the stream is open from the
+/// upstream through the proxy to the client. A fixed sleep only hopes for that: a stalled
+/// runner can outlast it. Fails at once when the client task ended without a chunk.
+async fn wait_until_open(opened: tokio::sync::oneshot::Receiver<()>) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), opened)
+        .await
+        .expect("the stream did not open within ten seconds")
+        .expect("the client task ended before its stream opened");
+}
+
 /// A fake OpenAI-compatible upstream that answers immediately and then holds the
 /// stream open forever. wiremock cannot trickle a stream, and the property under
 /// test needs the proxy's handler future to RESOLVE (headers at the client) while
@@ -3751,10 +3770,7 @@ async fn open_streams_hold_admission_slots_until_the_body_completes() {
     inner.max_in_flight_ai_requests = 2;
     let state = Arc::new(inner);
 
-    // Bind, learn the port, release, and serve on it (the serve fn binds itself).
-    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = probe.local_addr().unwrap();
-    drop(probe);
+    let (addr, _port) = reserve_port();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(sandhi_proxy::serve_with_shutdown_timeout(
         state.clone(),
@@ -3775,7 +3791,8 @@ async fn open_streams_hold_admission_slots_until_the_body_completes() {
 
     // Two clients hold streams open: headers received, one body chunk read, then HOLD.
     let open_stream = |client: reqwest::Client, url: String, body: serde_json::Value| {
-        tokio::spawn(async move {
+        let (opened_tx, opened) = tokio::sync::oneshot::channel();
+        let stream = tokio::spawn(async move {
             let mut resp = client
                 .post(url)
                 .header("authorization", "Bearer vk_demo")
@@ -3786,13 +3803,16 @@ async fn open_streams_hold_admission_slots_until_the_body_completes() {
             assert_eq!(resp.status(), 200);
             // First body chunk: the handler future has resolved; the body is open.
             let _ = resp.chunk().await.expect("first sse chunk").expect("chunk");
+            let _ = opened_tx.send(());
             // Hold the response (and so the stream) open until the task is aborted.
             std::future::pending::<()>().await;
-        })
+        });
+        (stream, opened)
     };
-    let a = open_stream(client.clone(), url.clone(), body.clone());
-    let b = open_stream(client.clone(), url.clone(), body.clone());
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let (a, a_opened) = open_stream(client.clone(), url.clone(), body.clone());
+    let (b, b_opened) = open_stream(client.clone(), url.clone(), body.clone());
+    wait_until_open(a_opened).await;
+    wait_until_open(b_opened).await;
 
     // The gauge sees both streams open (TD-0014 D6: no unobservable bound).
     let metrics = client
@@ -3903,9 +3923,7 @@ async fn translation_plane_streams_hold_admission_slots_too() {
     inner.max_in_flight_ai_requests = 1;
     let state = Arc::new(inner);
 
-    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = probe.local_addr().unwrap();
-    drop(probe);
+    let (addr, _port) = reserve_port();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(sandhi_proxy::serve_with_shutdown_timeout(
         state,
@@ -3925,7 +3943,8 @@ async fn translation_plane_streams_hold_admission_slots_too() {
         "stream": true
     });
     let open_stream = |client: reqwest::Client, url: String| {
-        tokio::spawn(async move {
+        let (opened_tx, opened) = tokio::sync::oneshot::channel();
+        let stream = tokio::spawn(async move {
             let mut resp = client
                 .post(url)
                 .header("x-api-key", "vk_demo")
@@ -3935,12 +3954,14 @@ async fn translation_plane_streams_hold_admission_slots_too() {
                 .expect("streaming request admitted");
             assert_eq!(resp.status(), 200);
             let _ = resp.chunk().await.expect("first sse chunk").expect("chunk");
+            let _ = opened_tx.send(());
             std::future::pending::<()>().await;
-        })
+        });
+        (stream, opened)
     };
 
-    let a = open_stream(client.clone(), url.clone());
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let (a, a_opened) = open_stream(client.clone(), url.clone());
+    wait_until_open(a_opened).await;
 
     let metrics = client
         .get(format!("http://{addr}/metrics"))
@@ -4096,18 +4117,15 @@ async fn serve_with_limits(
     inner.max_in_flight_ai_requests = max_connections * 4; // keep AI admission out of the way
     let state = Arc::new(inner);
 
-    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = probe.local_addr().unwrap();
-    drop(probe);
+    let (addr, port) = reserve_port();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(sandhi_proxy::serve_with_shutdown_timeout(
-        state,
-        addr,
-        async {
+    let server = tokio::spawn(async move {
+        let _port = port; // reserved for as long as the server runs
+        let shutdown = async {
             let _ = shutdown_rx.await;
-        },
-        grace,
-    ));
+        };
+        sandhi_proxy::serve_with_shutdown_timeout(state, addr, shutdown, grace).await
+    });
     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
     (
         addr,
@@ -4261,7 +4279,7 @@ async fn slowloris_connections_are_closed_after_the_header_read_timeout() {
 
 /// Adversarial-review finding 2 regression (#169): after the grace deadline the
 /// serve future must NOT leave hung streams attached — the upstream must see
-/// the connection close and the gauge must return to zero.
+/// the connection close. This test does not check the connection gauge.
 #[tokio::test]
 async fn drain_at_grace_expiry_actually_closes_hung_connections() {
     let (upstream, upstream_closed) = hanging_sse_upstream_watch().await;
@@ -4269,6 +4287,7 @@ async fn drain_at_grace_expiry_actually_closes_hung_connections() {
         serve_with_limits(upstream, 16, 64, 30, std::time::Duration::from_secs(1)).await;
     let url = format!("http://{addr}/v1/chat/completions");
 
+    let (opened_tx, opened) = tokio::sync::oneshot::channel();
     let holder = tokio::spawn(async move {
         let mut resp = client
             .post(url)
@@ -4281,29 +4300,43 @@ async fn drain_at_grace_expiry_actually_closes_hung_connections() {
             .send()
             .await
             .expect("admitted");
+        assert_eq!(resp.status(), 200);
         let _ = resp.chunk().await.expect("chunk").expect("chunk");
+        let _ = opened_tx.send(());
         std::future::pending::<()>().await;
     });
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // Shutting down before the request reaches the upstream would leave no upstream
+    // connection to close, and the assertion below could never be met.
+    wait_until_open(opened).await;
 
     // Shutdown: grace is 1s; the hung stream does NOT finish inside it.
     let _ = shutdown_tx.send(());
     let drained = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+    let served = drained
+        .expect("serve did not return within the grace window")
+        .expect("serve panicked");
+    // Proof that this proxy ran and had an open stream at the cutoff: one that failed to start
+    // returns a bind error here, and one with nothing open returns Ok. The stream's owner ends
+    // it before the deadline, because the default accounting wait exceeds this 1s grace, so
+    // the forced connection abort at the deadline is not what closes the upstream here.
     assert!(
-        drained.is_ok(),
-        "serve did not return within the grace window"
+        matches!(&served, Err(error) if sandhi_proxy::is_incomplete_shutdown(error)),
+        "serving must end incomplete because a stream was open at shutdown, got {served:?}"
     );
-    if let Ok(Err(error)) = drained {
-        panic!("serve failed: {error}");
-    }
 
-    // The point of the test: the hung connection did not outlive the deadline.
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    assert!(
-        upstream_closed.load(std::sync::atomic::Ordering::SeqCst),
-        "the upstream connection must be closed once the grace deadline passes — \
-         a detached task kept it (and its slot, lease and gauge) alive"
-    );
+    // The point of the test: the hung connection did not outlive the deadline. The upstream
+    // task notices the close asynchronously, so wait for it to run instead of for a fixed
+    // interval: under load 500 ms was not always enough, and the test failed without the
+    // connection having outlived anything.
+    let settle_by = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !upstream_closed.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(
+            tokio::time::Instant::now() < settle_by,
+            "the upstream connection must be closed once the grace deadline passes — \
+             a detached task kept it (and its slot, lease and gauge) alive"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     holder.abort();
 }
 

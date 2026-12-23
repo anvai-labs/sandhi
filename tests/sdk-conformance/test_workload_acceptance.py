@@ -265,7 +265,8 @@ def test_loopback_workload_smoke(request, tmp_path):
     report = workload.run_acceptance(binary, config)
     artifact = json.dumps(report, allow_nan=False)
     (tmp_path / "workload-smoke.json").write_text(artifact)
-    assert report["passed"], report
+    # Only the reason: the CI log cuts a full report off before the keys that name it.
+    assert report["passed"], (report.get("failure"), report.get("failure_stage"))
     assert len(report["phases"]) == 12
     assert {p["lane"] for p in report["phases"]} == {*workload.LANES, "provider-unary", "provider-sse"}
     assert {p["mode"] for p in report["phases"]} == {"closed", "fixed"}

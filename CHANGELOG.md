@@ -17,6 +17,27 @@ the source version. See
 [RELEASING.md](RELEASING.md). PyPI/npm use trusted publishing; crates reuse the existing token.
 A partly published release remains incomplete even when some artifacts are available.
 
+## [0.28.1] — Source candidate, 2026-12-23
+
+### Fixed
+
+- Replies and streams from llama.cpp work on the typed path. Its server adds a `timings`
+  object to every Chat reply and to the last chunk of every stream, and the portable
+  projection refused both because it did not know the field. `timings` is now accepted
+  when it holds only numbers; any other shape, and every other unknown field, is still
+  refused.
+- The release verifier gives npm time to finish processing, and downloads each tarball.
+  For v0.28.0 every publisher job succeeded and the verifier's first attempt still
+  reported a platform package missing: it gave up after about 100 seconds, and the
+  registry served that package's version record within a minute. The default
+  budget is now ten minutes (30 attempts 20 seconds apart under a shared 600-second
+  deadline), and npm is verified last so that a package which never appears cannot
+  use up the deadline before the other targets are diagnosed. The npm check also
+  downloads the main package's tarball and each expected platform package's and
+  checks it against the digest the registry advertises, where it used to read only
+  the version records: for minutes during v0.28.0's release the registry served the
+  main package's record while its tarball still answered 404.
+
 ## [0.28.0] — Source candidate, 2026-12-20
 
 ### Security
