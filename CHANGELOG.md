@@ -17,14 +17,15 @@ the source version. See
 [RELEASING.md](RELEASING.md). PyPI/npm use trusted publishing; crates reuse the existing token.
 A partly published release remains incomplete even when some artifacts are available.
 
-## [Unreleased]
+## [0.28.1] — Source candidate, 2026-12-23
 
 ### Fixed
 
-- Replies from llama.cpp work on the typed path. Its server adds a `timings` object
-  to every Chat reply, and the portable projection refused the whole reply because it did
-  not know the field. `timings` is now accepted when it holds only numbers; any other
-  shape, and every other unknown field, is still refused.
+- Replies and streams from llama.cpp work on the typed path. Its server adds a `timings`
+  object to every Chat reply and to the last chunk of every stream, and the portable
+  projection refused both because it did not know the field. `timings` is now accepted
+  when it holds only numbers; any other shape, and every other unknown field, is still
+  refused.
 - The release verifier gives npm time to finish processing, and downloads each tarball.
   For v0.28.0 every publisher job succeeded and the verifier's first attempt still
   reported a platform package missing: it gave up after about 100 seconds, and the
