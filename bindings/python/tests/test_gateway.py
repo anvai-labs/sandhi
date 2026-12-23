@@ -281,6 +281,8 @@ def test_catalog_serves_curated_model_data():
         ("deepseek", "deepseek-v4-pro"),
         ("mistral", "mistral-large-latest"),
         ("zai", "glm-4.6"),
+        ("zai", "glm-5.3-flash"),
+        ("zai", "glm-5.4"),
         ("qwen", "qwen3-max"),
         ("groq", "llama-3.3-70b-versatile"),
         ("cerebras", "llama-3.3-70b"),
@@ -297,6 +299,19 @@ def test_catalog_serves_curated_model_data():
         assert model["thinking"]["effort"]["values"] == ["low", "high", "max"]
         assert "encoding" not in model["thinking"]
         assert "reasoning_effort_values" not in model.get("extensions", {})
+        assert "default_temperature" not in model
+    # Z.AI GLM-5.3-Flash and GLM-5.4 are reasoning-only (docs.z.ai: "thinking.type
+    # only supports enabled"): 1M context, 128K output, multimodal input.
+    zai = {model["id"]: model for model in json.loads(sg.provider_models_json("zai"))}
+    for model_id in ("glm-5.3-flash", "glm-5.4"):
+        model = zai[model_id]
+        assert model["max_input_tokens"] == 1_000_000
+        assert model["max_output_tokens"] == 131_072
+        assert model["capabilities"]["vision"] is True
+        assert model["capabilities"]["reasoning"] is True
+        # The sanitized projection omits a false `can_disable` entirely.
+        assert model["thinking"].get("can_disable", False) is False
+        assert model["thinking"]["effort"]["default"] == "max"
         assert "default_temperature" not in model
     # Aggregators stay empty (dynamic hosting catalogs -- live discovery).
     assert json.loads(sg.provider_models_json("openrouter")) == []
