@@ -517,6 +517,31 @@ fn compat_entry(
     }
 }
 
+/// A Z.AI reasoning-only model: 1M context, 128K output, multimodal input,
+/// `reasoning_effort` low/high/max (default `max`), thinking cannot be disabled.
+fn zai_reasoning_entry(id: &str, display_name: &str) -> ModelDescriptorV1 {
+    let mut model = compat_entry(
+        id,
+        display_name,
+        1_000_000,
+        Some(131_072),
+        ProviderCapabilitiesV1 {
+            vision: true,
+            reasoning: true,
+            structured_output: true,
+            prompt_cache_usage: true,
+            ..compat_base_caps()
+        },
+    );
+    model.default_temperature = None;
+    model.thinking = ThinkingCapabilityV1::effort(
+        ThinkingEncodingV1::ZaiOpenaiChat,
+        &["low", "high", "max"],
+        Some("max"),
+    );
+    model
+}
+
 /// Baseline capabilities every seeded compat lineup shares (chat + streaming + tools).
 fn compat_base_caps() -> ProviderCapabilitiesV1 {
     ProviderCapabilitiesV1 {
@@ -680,6 +705,15 @@ fn compat_models(slug: &str) -> Vec<ModelDescriptorV1> {
                 );
                 model
             },
+            // GLM-5.3-Flash and GLM-5.4 (docs.z.ai model pages): a 1M context
+            // window with a 128K output limit, image/video/file input, and
+            // `reasoning_effort` low/high/max with `max` recommended. The pages
+            // state "thinking.type only supports enabled", so these models stay
+            // reasoning-only: `can_disable` is false and an admitted disable is
+            // refused rather than silently ignored upstream. Thinking is on by
+            // default, so no default temperature is advertised.
+            zai_reasoning_entry("glm-5.3-flash", "GLM-5.3 Flash"),
+            zai_reasoning_entry("glm-5.4", "GLM-5.4"),
             compat_entry(
                 "glm-4.6",
                 "GLM-4.6",
@@ -832,6 +866,7 @@ pub fn provider_descriptor(name: &str) -> Option<ProviderDescriptorV1> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sandhi_core::chat::ThinkingRequestV1;
 
     #[test]
     fn resolves_aliases_to_canonical_slugs() {
@@ -1181,6 +1216,60 @@ mod tests {
             );
             assert!(zai.thinking.budget_tokens.is_none());
             assert_eq!(zai.thinking.sanitized().encoding, None);
+
+            // Z.AI documents the GLM-5.x family as reasoning-only: "thinking.type
+            // only supports enabled; thinking cannot be disabled" (GLM-5.3-Flash
+            // and GLM-5.4 model pages, docs.z.ai). The catalog must agree, or a
+            // consumer's admitted "disable" would be silently ignored upstream.
+            let zai = provider_descriptor("zai").unwrap();
+            for (id, vision) in [("glm-5.3-flash", true), ("glm-5.4", true)] {
+                let model = zai.models.iter().find(|model| model.id == id).unwrap();
+                assert_eq!(model.max_input_tokens, Some(1_000_000));
+                assert_eq!(model.max_output_tokens, Some(131_072));
+                assert_eq!(model.default_temperature, None);
+                assert_eq!(model.capabilities.vision, vision);
+                assert!(model.capabilities.reasoning);
+                assert!(model.capabilities.streaming);
+                assert!(model.capabilities.tools);
+                assert!(model.capabilities.structured_output);
+                assert!(model.capabilities.prompt_cache_usage);
+                assert_eq!(
+                    model.thinking.encoding,
+                    Some(ThinkingEncodingV1::ZaiOpenaiChat)
+                );
+                assert!(!model.thinking.can_disable);
+                assert_eq!(
+                    model
+                        .thinking
+                        .effort
+                        .as_ref()
+                        .map(|effort| (effort.values.clone(), effort.default.clone())),
+                    Some((
+                        vec!["low".to_owned(), "high".to_owned(), "max".to_owned()],
+                        Some("max".to_owned())
+                    ))
+                );
+                assert!(model
+                    .thinking
+                    .admits(&ThinkingRequestV1::enabled())
+                    .is_err()); // an explicit control is required
+                assert!(model
+                    .thinking
+                    .admits(&ThinkingRequestV1 {
+                        enabled: true,
+                        effort: Some("low".to_owned()),
+                        budget_tokens: None,
+                    })
+                    .is_ok());
+                assert_eq!(
+                    model.thinking.admits(&ThinkingRequestV1 {
+                        enabled: false,
+                        effort: None,
+                        budget_tokens: None,
+                    }),
+                    Err("model cannot disable thinking with additional controls".to_owned())
+                );
+            }
         }
         // Alias resolution reaches the same lineup.
         let grok = provider_descriptor("grok").unwrap();
