@@ -1,7 +1,7 @@
 //! Complete-event portable Chat projection over the existing qualified source.
 //! Transport deadlines, source measurements and settlement remain with that owner.
 use crate::buffered_fidelity::{
-    array, fields, id, optional_role, optional_text, string_args, text,
+    array, fields, id, llamacpp_timings, optional_role, optional_text, string_args, text,
 };
 use crate::{ByteStream, ChatEventStream, ProviderError};
 use futures_util::StreamExt;
@@ -97,6 +97,9 @@ impl Projection {
         if self.done {
             return Err(invalid());
         }
+        if !llamacpp_timings(value) {
+            return Err(invalid());
+        }
         fields(
             value,
             &[
@@ -110,6 +113,7 @@ impl Projection {
                 "service_tier",
                 "request_id",
                 "obfuscation",
+                "timings",
             ],
         )?;
         if value
@@ -381,6 +385,30 @@ mod tests {
                 Value::Null
             ))
             .is_err());
+    }
+
+    #[test]
+    fn llamacpp_timings_on_the_last_chunks_do_not_refuse_the_stream() {
+        // llama-server puts them on the usage chunk, or on the finish chunk when the
+        // caller did not ask for usage (build b1-6ea215d, 2026-12).
+        let timings = json!({"cache_n":29,"prompt_n":1,"prompt_ms":3.707,"predicted_n":3,"predicted_per_second":473.33});
+        let mut finish = chunk(json!({}), "stop".into());
+        finish["timings"] = timings.clone();
+        let usage = json!({"id":"fixture","object":"chat.completion.chunk","choices":[],
+            "usage":{"completion_tokens":3,"prompt_tokens":30,"total_tokens":33},"timings":timings});
+        let mut state = Projection::default();
+        let events = state
+            .event(&chunk(json!({"content":"hi"}), Value::Null))
+            .unwrap();
+        assert!(matches!(&events[..], [Event::TextDelta { delta }] if delta == "hi"));
+        assert!(state.event(&finish).unwrap().is_empty());
+        assert!(state.event(&usage).unwrap().is_empty());
+
+        for timings in [json!({"state":{"id":1}}), json!({"note":"x"}), json!([1])] {
+            let mut other = finish.clone();
+            other["timings"] = timings.clone();
+            assert!(Projection::default().event(&other).is_err(), "{timings}");
+        }
     }
 
     #[test]

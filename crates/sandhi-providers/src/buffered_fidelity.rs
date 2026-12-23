@@ -88,6 +88,16 @@ pub(crate) fn anthropic_direct_caller(block: &Value) -> bool {
         _ => false,
     }
 }
+/// llama.cpp adds `timings` to every Chat reply and to the last stream chunk. A flat
+/// object of numbers only measures the request, so leaving it out of portable output
+/// loses no content. Any other shape could carry state and is refused.
+pub(crate) fn llamacpp_timings(value: &Value) -> bool {
+    match value.get("timings") {
+        None | Some(Value::Null) => true,
+        Some(Value::Object(timings)) => timings.values().all(Value::is_number),
+        _ => false,
+    }
+}
 fn unique(ids: &mut BTreeSet<String>, value: &Value, key: &str) -> Result<(), ProviderError> {
     if ids.insert(id(value, key)?.into()) {
         Ok(())
@@ -116,6 +126,9 @@ pub(crate) fn validate(family: Family, body: &Value) -> Result<Option<String>, P
     }
 }
 fn chat(body: &Value) -> Result<Option<String>, ProviderError> {
+    if !llamacpp_timings(body) {
+        return Err(invalid());
+    }
     fields(
         body,
         &[
@@ -128,6 +141,7 @@ fn chat(body: &Value) -> Result<Option<String>, ProviderError> {
             "system_fingerprint",
             "service_tier",
             "request_id",
+            "timings",
         ],
     )?;
     let choices = array(body, "choices")?;
@@ -487,6 +501,40 @@ mod tests {
             assert!(
                 validate(Family::AnthropicMessages, &other).is_err(),
                 "{caller}"
+            );
+        }
+    }
+    #[test]
+    fn llamacpp_timings_are_portable_only_as_plain_numbers() {
+        // Captured shape from llama-server (build b1-6ea215d, 2026-12).
+        let body = json!({"choices":[{"finish_reason":"length","index":0,"message":{"role":"assistant","content":"Hello!"}}],
+            "created":1797999851,"model":"qwen2.5-0.5b","system_fingerprint":"b1-6ea215d","object":"chat.completion",
+            "usage":{"completion_tokens":8,"prompt_tokens":30,"total_tokens":38,"prompt_tokens_details":{"cached_tokens":5}},
+            "id":"chatcmpl-1","timings":{"cache_n":5,"prompt_n":25,"prompt_ms":8.082,"prompt_per_token_ms":0.32328,
+            "prompt_per_second":3093.29,"predicted_n":8,"predicted_ms":23.142,"predicted_per_token_ms":2.89275,"predicted_per_second":345.69}});
+        assert!(validate(Family::OpenaiChatCompletions, &body).is_ok());
+        for timings in [
+            json!({"prompt_n":25,"note":"opaque"}),
+            json!({"prompt_n":25,"state":{"id":1}}),
+            json!({"prompt_n":[25]}),
+            json!([25]),
+            json!("25"),
+            json!(25),
+        ] {
+            let mut other = body.clone();
+            other["timings"] = timings.clone();
+            assert!(
+                validate(Family::OpenaiChatCompletions, &other).is_err(),
+                "{timings}"
+            );
+        }
+        // Only the top level of a reply carries it.
+        for at in ["/choices/0", "/choices/0/message"] {
+            let mut other = body.clone();
+            other.pointer_mut(at).unwrap()["timings"] = body["timings"].clone();
+            assert!(
+                validate(Family::OpenaiChatCompletions, &other).is_err(),
+                "{at}"
             );
         }
     }
