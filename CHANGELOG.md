@@ -17,7 +17,7 @@ the source version. See
 [RELEASING.md](RELEASING.md). PyPI/npm use trusted publishing; crates reuse the existing token.
 A partly published release remains incomplete even when some artifacts are available.
 
-## [0.28.1] — Source candidate, 2026-12-23
+## [0.28.2] — Source candidate, 2026-12-23
 
 ### Added
 
@@ -28,6 +28,8 @@ A partly published release remains incomplete even when some artifacts are avail
   `can_disable` stays false and a requested disable is refused instead of being
   silently ignored upstream. Consumers can now admit an explicit `low` effort for
   these models instead of running every turn at the default `max`.
+
+## [0.28.1] — Source candidate, 2026-12-23
 
 ### Fixed
 
