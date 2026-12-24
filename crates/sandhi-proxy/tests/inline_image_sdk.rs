@@ -208,6 +208,15 @@ async fn gateway(
         .unwrap(),
     ));
     let state = Arc::new(state);
+    // Keep the proxy's own accounting diagnostics. Without a subscriber a wait
+    // timeout leaves only the client's 502; the transition and ledger stage that
+    // explain it are dropped, as in the 2026-12-23 public CI failure of this test.
+    static TRACE: std::sync::Once = std::sync::Once::new();
+    TRACE.call_once(|| {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter("sandhi_proxy=warn")
+            .try_init();
+    });
     sandhi_proxy::settlement::buffered::enable(
         &state,
         sandhi_proxy::settlement::buffered::Config::new(

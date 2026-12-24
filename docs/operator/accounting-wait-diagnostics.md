@@ -152,3 +152,15 @@ units. The [sanitized artifact](../reviews/artifacts/controlled-ledger-waits-202
 exports actual execution/reservation/receipt joins. These are unpaired store
 fixtures without provider inference; they do not replace the paired HTTP/source
 evidence or prove the cause of a spontaneous failure.
+
+A [second public CI occurrence](../reviews/controlled-slow-commit-2026-12-23.md)
+on 2026-12-23 left no wait record, because the inline-image SDK gateway
+installed no subscriber. That gateway, five other tracked gateways and the shared
+file-backed test fixture now keep these warnings. The same note records a
+controlled case on the released server: delaying each `fsync` to 1.1 s expired
+`terminal_settlement` inside `settle_receipt_call`, with prompt worker start, one
+ledger call and zero busy returns. That wait covers two commits, so it expires at
+half the sync delay of admission. It is a reproduced shape, not the cause of any
+spontaneous failure.
+On storage that commits this slowly, `SANDHI_ACCOUNTING_WAIT_MS` raises the
+standalone wait; the default and the failure rule are unchanged.

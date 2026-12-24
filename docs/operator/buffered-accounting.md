@@ -182,7 +182,7 @@ counts, cache-read weight frozen at admission, or receipt identity.
 | Omitted output limit | 4096 tokens | `SANDHI_DEFAULT_MAX_OUTPUT_TOKENS` (1–1,000,000), clamped only to an explicit backend model maximum; see below |
 | Streaming setup / idle / body | 30s / 90s / 180s | Validated 240s ceiling; explicit configured policies can override |
 | Retained owners | 64 | One slot spans the detached HTTP operation |
-| Each accounting wait | 2 seconds | A timed-out wait does not cancel or repeat a possibly committed transition |
+| Each accounting wait | 2 seconds (`SANDHI_ACCOUNTING_WAIT_MS`) | A timed-out wait does not cancel or repeat a possibly committed transition; the terminal-settlement wait covers two commits |
 | Transport deadline | 120 seconds | Existing global/endpoint/model buffered policy may override, up to 600 seconds |
 | HTTP wait | Transport + three accounting waits | A longer client timeout cannot extend it |
 | Retained intent capacity | 100,000 | Retention and migration are separate work |
@@ -191,6 +191,21 @@ Embedders can call `settlement::buffered::enable(&Arc<ProxyState>, Config::new(.
 before serving. Configuration is immutable after enable. The library validates
 capacity 1–1024, accounting waits up to 30 seconds and transport deadlines up to
 600 seconds. See [buffered deadline policy](buffered-deadlines.md).
+
+The standalone wait is an operator setting. `SANDHI_ACCOUNTING_WAIT_MS` takes a
+whole number of milliseconds from 1 to 30,000, written with digits only, and is
+read before any store opens; any other supplied value refuses startup. The
+server prints the effective wait when it differs from the default. The HTTP
+wait, the proof deadline and the liability window all derive from it, so a
+longer wait lengthens the first two by three times the increase, the liability
+window by the same up to its 900-second reservation limit, and tracked delivery
+at shutdown stops earlier by the increase. Raise it only for storage whose
+commits take hundreds of milliseconds or more: the terminal-settlement wait
+covers two commits and expires once one sync exceeds half the wait, after which
+the client holds a non-retryable 502 for a reply the model already produced.
+Keep it well below `SANDHI_SHUTDOWN_GRACE_SECS`: shutdown gives settlement up to
+one wait and then runs its final inventory inside the same grace. A wait as long
+as the grace stops tracked streams as soon as shutdown begins.
 
 Tracked streams use the authorized endpoint/model's setup, idle and body limits.
 Admission reserves setup + body duration plus three accounting waits and 60 seconds

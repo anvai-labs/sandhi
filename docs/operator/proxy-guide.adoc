@@ -150,6 +150,10 @@ sandhi-proxy listening on http://127.0.0.1:8787  (OpenAI Chat/Responses | Anthro
 | _removed; must be unset_
 | Any supplied value, including `tracked` or `off`, refuses startup. All generation uses one paired durable owner; provider FFI remains ledger-free.
 
+| `SANDHI_ACCOUNTING_WAIT_MS`
+| `2000`
+| Wait for each durable accounting step of a tracked request: reserve, authorize or settle. Whole number of milliseconds from `1` to `30000`, digits only; any other supplied value refuses startup before stores open. Raise it only for storage whose commits take hundreds of milliseconds or more. The HTTP wait, liability window and shutdown headroom grow with it; keep it well below `SANDHI_SHUTDOWN_GRACE_SECS`. See link:buffered-accounting.md[buffered accounting].
+
 | `SANDHI_DEFAULT_MAX_OUTPUT_TOKENS`
 | `4096`
 | Operator-owned missing-chat-limit default (positive integer up to 1,000,000); a declared model ceiling can narrow it. Explicit caller limits stay explicit. This is an admission estimate, not a universal physical bound; constrained Codex keeps its codec's omitted wire maximum. Native Text Completions defaults to `16`; Embeddings is input-only.

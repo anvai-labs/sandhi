@@ -17,6 +17,25 @@ the source version. See
 [RELEASING.md](RELEASING.md). PyPI/npm use trusted publishing; crates reuse the existing token.
 A partly published release remains incomplete even when some artifacts are available.
 
+## [Unreleased]
+
+### Added
+
+- `SANDHI_ACCOUNTING_WAIT_MS` sets how long the standalone server waits for each
+  durable accounting step of a request: reserve, authorize or settle. The default
+  stays 2000 ms and the range is 1 to 30,000; any other value refuses startup.
+  On storage where one commit takes about a second, the server answered 502 after
+  the model had already replied, with the budget still charged. The failure rule
+  is unchanged: a wait that still expires returns the same 502.
+
+### Fixed
+
+- Proxy test gateways keep the server's accounting diagnostics. The SDK
+  conformance gateway for inline images installed no log subscriber, so a wait
+  timeout in public CI on 2026-12-23 left only the client's 502. It, five other tracked
+  gateways and the shared file-backed test fixture, and so every gateway built on it,
+  now print the timed-out transition and ledger stage.
+
 ## [0.28.2] — Source candidate, 2026-12-23
 
 ### Added

@@ -81,6 +81,24 @@ def test_explicit_invalid_authentication_values_never_open_starter_or_operator(s
     assert not database.exists()
 
 
+@pytest.mark.parametrize("value", [
+    "", "0", "-1", "+2000", "30001", "2s", "1.5", " 2000",
+    pytest.param(b"\xff", marks=pytest.mark.skipif(os.name != "posix", reason="POSIX byte environment")),
+])
+def test_invalid_accounting_wait_refuses_startup_before_state_changes(store_startup_binary, tmp_path, value):
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("SANDHI_", "SENTINELPASS_"))}
+    bind = f"127.0.0.1:{_free_port()}"
+    database = tmp_path / "must-not-open.db"
+    env.update(SANDHI_STORE=str(database), SANDHI_BIND=bind, SANDHI_ACCOUNTING_WAIT_MS=value)
+    result = subprocess.run([str(store_startup_binary)], env=env, cwd=tmp_path,
+                            capture_output=True, text=True, timeout=8)
+    assert result.returncode == 2, result.stderr
+    assert "SANDHI_ACCOUNTING_WAIT_MS must be a whole number of milliseconds from 1 to 30000" in result.stderr
+    assert not database.exists()
+    with httpx.Client(timeout=1) as client, pytest.raises(httpx.TransportError):
+        client.get("http://" + bind + "/readyz")
+
+
 @pytest.fixture
 def store_process(store_startup_binary, gated_provider, tmp_path):
     @contextmanager
