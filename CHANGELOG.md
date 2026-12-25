@@ -17,7 +17,7 @@ the source version. See
 [RELEASING.md](RELEASING.md). PyPI/npm use trusted publishing; crates reuse the existing token.
 A partly published release remains incomplete even when some artifacts are available.
 
-## [Unreleased]
+## [0.28.3] — Source candidate, 2026-12-25
 
 ### Added
 
@@ -30,6 +30,12 @@ A partly published release remains incomplete even when some artifacts are avail
 
 ### Fixed
 
+- A Python process that used `sandhi_gateway` could print the right result and then exit with
+  SIGSEGV: a call's completion could still be running on a Rust thread while the interpreter
+  shut down. The module now drops its pending calls and waits for its completions at exit, for
+  up to two seconds. A call made after that point, for example from an `atexit` handler
+  registered before the import, raises `RuntimeError`; closing a stream still works. The
+  protection covers the main interpreter, and needs the import to happen before the exit begins.
 - Proxy test gateways keep the server's accounting diagnostics. The SDK
   conformance gateway for inline images installed no log subscriber, so a wait
   timeout in public CI on 2026-12-23 left only the client's 502. It, five other tracked

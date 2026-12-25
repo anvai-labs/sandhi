@@ -186,7 +186,7 @@ impl Call {
 
     pub(super) fn stream(self) -> SdkEventStream {
         let (tx, rx) = mpsc::channel(64);
-        let task = pyo3_async_runtimes::tokio::get_runtime().spawn(async move {
+        let task = crate::bridge::runtime().spawn(async move {
             let dialect = self.dialect;
             let handle = self.handle.clone();
             if let Err(error) = self.deliver(&tx).await {
@@ -301,7 +301,7 @@ impl SdkEventStream {
         let py = slf.py();
         let rx = slf.rx.clone();
         let keepalive: Py<Self> = slf.into();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::bridge::future_into_py(py, async move {
             // anext() can be called on a temporary stream. Keep it alive
             // until this read completes so Drop cannot abort it prematurely.
             let _stream = keepalive;
@@ -315,8 +315,17 @@ impl SdkEventStream {
 
     fn aclose<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         self.task.abort();
+        if crate::bridge::is_shutting_down() {
+            // Cleanup code may still close its streams; the abort above is all that is left to do.
+            let done = py
+                .import("asyncio")?
+                .call_method0("get_running_loop")?
+                .call_method0("create_future")?;
+            done.call_method1("set_result", (py.None(),))?;
+            return Ok(done);
+        }
         let rx = self.rx.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        crate::bridge::future_into_py(py, async move {
             let mut rx = rx.lock().await;
             rx.close();
             while rx.try_recv().is_ok() {}
