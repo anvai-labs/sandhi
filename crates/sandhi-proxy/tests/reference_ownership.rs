@@ -189,6 +189,14 @@ fn uninitialized_state(path: &str, provider: ProviderHandle, logical: bool) -> A
 }
 fn state(path: &str, provider: ProviderHandle, logical: bool) -> Arc<ProxyState> {
     let state = uninitialized_state(path, provider, logical);
+    // Keep the proxy's accounting diagnostics: a wait timeout must name its
+    // transition and ledger stage, not only the client's 502.
+    static TRACE: std::sync::Once = std::sync::Once::new();
+    TRACE.call_once(|| {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter("sandhi_proxy=warn")
+            .try_init();
+    });
     sandhi_proxy::settlement::buffered::enable(
         &state,
         sandhi_proxy::settlement::buffered::Config::new(

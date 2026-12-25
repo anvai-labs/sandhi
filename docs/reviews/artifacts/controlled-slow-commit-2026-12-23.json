@@ -1,0 +1,390 @@
+{
+  "evidence_kind": "controlled slow commit on the released standalone server, plus one public CI occurrence without diagnostics",
+  "date": "2026-12-23",
+  "public_ci_occurrence": {
+    "repository": "anvai-labs/sandhi",
+    "run_id": 51407473515,
+    "attempt": 1,
+    "job_id": 158842693113,
+    "job_name": "SDK conformance (real vendor SDKs)",
+    "head_sha": "b96c4ce6c92d533e5059a842535fdd656a25b38b",
+    "branch": "main",
+    "pytest": "tests/sdk-conformance/test_inline_image_matrix.py::test_actual_sdk_inline_images_join_source_usage_and_receipts[ollama]",
+    "rust_test": "real_sdk_inline_images_ollama",
+    "failed_cell": "ollama/gemini_generate_content/false",
+    "cells_passed_before_failure": 6,
+    "pytest_summary": "1 failed, 861 passed, 3 skipped in 974.77s (0:16:14)",
+    "client_error": "502 accounting unresolved; upstream may have completed; do not automatically retry",
+    "proxy_wait_records_in_job_log": 0,
+    "attempt_2": "success",
+    "cause": null,
+    "develop_ci_of_the_same_proxy_source": {
+      "head_sha": "f7f183bf",
+      "push": "success",
+      "pull_request": "success"
+    }
+  },
+  "controlled": {
+    "binary": "sandhi-proxy 0.28.1, release asset sandhi-proxy-v0.28.1-x86_64-unknown-linux-gnu.tar.gz",
+    "asset_sha256": "018a811b22c57b284f157083377a3bd2b7134c77476de75eabead346d56241ba",
+    "binary_linkage": "dynamically linked (libc, libm, libgcc_s)",
+    "build": "not rebuilt; the published binary was run as downloaded",
+    "configuration": {
+      "listener": "loopback, shared starter (no virtual keys)",
+      "upstream": "one OpenAI-compatible stand-in on loopback, fixed chat reply with usage",
+      "store": "one fresh SQLite file per run",
+      "retained_owners": 64,
+      "accounting_wait_ms": 2000,
+      "transport_deadline_secs": 120,
+      "log_filter": "warn"
+    },
+    "network": "loopback-only network namespace; no route to any other network",
+    "method": "LD_PRELOAD shim sleeping before each fsync(2) call from the 52nd call on; startup syncs 0-51 were not delayed",
+    "request": "one non-streaming POST /v1/chat/completions per run, max_tokens 64",
+    "startup_syncs_observed": 51,
+    "sync_calls_per_request_before_delivery": 4,
+    "platform": "Linux x86_64, WSL2, idle machine"
+  },
+  "runs": [
+    {
+      "label": "baseline-no-delay",
+      "sync_delay_us": null,
+      "http_status": 200,
+      "request_wall_seconds": [
+        0.05,
+        0.04,
+        0.08,
+        0.03,
+        0.07,
+        0.07
+      ],
+      "requests": 6,
+      "wait_records": 0
+    },
+    {
+      "label": "delay-800ms",
+      "sync_delay_us": 800000,
+      "http_status": 200,
+      "request_wall_seconds": [
+        3.24
+      ],
+      "wait_records": 0,
+      "syncs_after_startup": [
+        {
+          "call": 51,
+          "at_ms": 392,
+          "held_ms": 800
+        },
+        {
+          "call": 52,
+          "at_ms": 1204,
+          "held_ms": 801
+        },
+        {
+          "call": 53,
+          "at_ms": 2013,
+          "held_ms": 801
+        },
+        {
+          "call": 54,
+          "at_ms": 2823,
+          "held_ms": 801
+        },
+        {
+          "call": 55,
+          "at_ms": 5638,
+          "held_ms": 801
+        },
+        {
+          "call": 56,
+          "at_ms": 6447,
+          "held_ms": 801
+        }
+      ]
+    },
+    {
+      "label": "delay-1100ms",
+      "sync_delay_us": 1100000,
+      "http_status": 502,
+      "request_wall_seconds": [
+        4.22
+      ],
+      "client_message": "accounting unresolved; upstream may have completed; do not automatically retry",
+      "wait_record": {
+        "request_id": "example-request-1",
+        "transition": "terminal_settlement",
+        "reason": "wait_timeout",
+        "wait_ms": 2000,
+        "wait_started_us": 49,
+        "wait_elapsed_us": 2001426,
+        "job_stage": "running",
+        "elapsed_us": 2001470,
+        "queue_us": 30,
+        "run_us": 2001440,
+        "publication_us": null,
+        "published_at_us": null,
+        "interrupted": false,
+        "ledger_stage": "settle_receipt_call",
+        "ledger_stage_us": 893461,
+        "ledger_calls": 1,
+        "ledger_busy_returns": 0,
+        "ledger_backoff_us": 0,
+        "store_admission_stage": "unobserved",
+        "store_admission_stage_us": null,
+        "readiness": "pending"
+      },
+      "syncs_after_startup": [
+        {
+          "call": 51,
+          "at_ms": 492,
+          "held_ms": 1100
+        },
+        {
+          "call": 52,
+          "at_ms": 1600,
+          "held_ms": 1101
+        },
+        {
+          "call": 53,
+          "at_ms": 2710,
+          "held_ms": 1100
+        },
+        {
+          "call": 54,
+          "at_ms": 3818,
+          "held_ms": 1100
+        },
+        {
+          "call": 55,
+          "at_ms": 6714,
+          "held_ms": 1100
+        },
+        {
+          "call": 56,
+          "at_ms": 7825,
+          "held_ms": 1100
+        }
+      ],
+      "store_after_shutdown": {
+        "budget_reservation_rows": 2,
+        "reservations_settled": 2,
+        "budget_terminal_observation_rows": 1,
+        "budget_settlement_outbox_rows": 1,
+        "outbox_charged_tokens": 11,
+        "budget_execution_intent_rows": 1
+      }
+    },
+    {
+      "label": "delay-1200ms",
+      "sync_delay_us": 1200000,
+      "http_status": 502,
+      "request_wall_seconds": [
+        4.42
+      ],
+      "client_message": "accounting unresolved; upstream may have completed; do not automatically retry",
+      "wait_record": {
+        "request_id": "example-request-2",
+        "transition": "terminal_settlement",
+        "reason": "wait_timeout",
+        "wait_ms": 2000,
+        "wait_started_us": 35,
+        "wait_elapsed_us": 2001709,
+        "job_stage": "running",
+        "elapsed_us": 2001739,
+        "queue_us": 19,
+        "run_us": 2001720,
+        "publication_us": null,
+        "published_at_us": null,
+        "interrupted": false,
+        "ledger_stage": "settle_receipt_call",
+        "ledger_stage_us": 789715,
+        "ledger_calls": 1,
+        "ledger_busy_returns": 0,
+        "ledger_backoff_us": 0,
+        "store_admission_stage": "unobserved",
+        "store_admission_stage_us": null,
+        "readiness": "pending"
+      },
+      "syncs_after_startup": [
+        {
+          "call": 51,
+          "at_ms": 493,
+          "held_ms": 1200
+        },
+        {
+          "call": 52,
+          "at_ms": 1702,
+          "held_ms": 1200
+        },
+        {
+          "call": 53,
+          "at_ms": 2913,
+          "held_ms": 1201
+        },
+        {
+          "call": 54,
+          "at_ms": 4124,
+          "held_ms": 1200
+        },
+        {
+          "call": 55,
+          "at_ms": 6917,
+          "held_ms": 1201
+        },
+        {
+          "call": 56,
+          "at_ms": 8121,
+          "held_ms": 1200
+        }
+      ],
+      "store_after_shutdown": {
+        "budget_reservation_rows": 2,
+        "reservations_settled": 2,
+        "budget_terminal_observation_rows": 1,
+        "budget_settlement_outbox_rows": 1,
+        "budget_execution_intent_rows": 1
+      }
+    },
+    {
+      "label": "delay-2500ms",
+      "sync_delay_us": 2500000,
+      "http_status": 502,
+      "request_wall_seconds": [
+        2.0
+      ],
+      "client_message": "accounting unresolved; upstream may have completed; do not automatically retry",
+      "wait_record": {
+        "request_id": "example-request-3",
+        "transition": "admission",
+        "reason": "wait_timeout",
+        "wait_ms": 2000,
+        "wait_started_us": 16,
+        "wait_elapsed_us": 2001151,
+        "job_stage": "running",
+        "elapsed_us": 2001161,
+        "queue_us": 29,
+        "run_us": 2001132,
+        "publication_us": null,
+        "published_at_us": null,
+        "interrupted": false,
+        "ledger_stage": "reserve_call",
+        "ledger_stage_us": 2001132,
+        "ledger_calls": 1,
+        "ledger_busy_returns": 0,
+        "ledger_backoff_us": 0,
+        "store_admission_stage": "commit",
+        "store_admission_stage_us": 2000827,
+        "readiness": "pending"
+      },
+      "syncs_after_startup": [
+        {
+          "call": 51,
+          "at_ms": 392,
+          "held_ms": 2500
+        },
+        {
+          "call": 52,
+          "at_ms": 3379,
+          "held_ms": 2500
+        },
+        {
+          "call": 53,
+          "at_ms": 5889,
+          "held_ms": 2501
+        },
+        {
+          "call": 54,
+          "at_ms": 8394,
+          "held_ms": 2500
+        }
+      ],
+      "store_after_shutdown": {
+        "budget_reservation_rows": 2,
+        "reservations_settled": 2,
+        "budget_terminal_observation_rows": 0,
+        "budget_settlement_outbox_rows": 0,
+        "budget_execution_intent_rows": 1
+      }
+    }
+  ],
+  "repeats_with_upstream_call_count": [
+    {
+      "label": "delay-1100ms-repeat",
+      "sync_delay_us": 1100000,
+      "http_status": 502,
+      "request_wall_seconds": [
+        4.23
+      ],
+      "upstream_calls": 1,
+      "transition": "terminal_settlement",
+      "ledger_stage": "settle_receipt_call",
+      "ledger_stage_us": 893023,
+      "queue_us": 70,
+      "wait_elapsed_us": 2001300,
+      "run_us": 2001283,
+      "ledger_calls": 1,
+      "ledger_busy_returns": 0,
+      "ledger_backoff_us": 0,
+      "readiness": "pending"
+    },
+    {
+      "label": "delay-2500ms-repeat",
+      "sync_delay_us": 2500000,
+      "http_status": 502,
+      "request_wall_seconds": [
+        2.0
+      ],
+      "upstream_calls": 0,
+      "transition": "admission",
+      "ledger_stage": "reserve_call",
+      "ledger_stage_us": 2001102,
+      "store_admission_stage": "commit",
+      "store_admission_stage_us": 2000821,
+      "queue_us": 26,
+      "wait_elapsed_us": 2001119,
+      "run_us": 2001103,
+      "ledger_calls": 1,
+      "ledger_busy_returns": 0,
+      "ledger_backoff_us": 0,
+      "readiness": "pending"
+    }
+  ],
+  "changed_test_binary_under_the_same_shim": {
+    "test": "real_sdk_inline_images_ollama",
+    "sync_delay_us": 2500000,
+    "sync_skip": 0,
+    "failed_cell": "ollama/chat_completions/false",
+    "record_before_the_clients_502": {
+      "transition": "admission",
+      "reason": "wait_timeout",
+      "ledger_stage": "reserve_call",
+      "store_admission_stage": "commit",
+      "queue_us": 152,
+      "ledger_calls": 1,
+      "ledger_busy_returns": 0,
+      "ledger_backoff_us": 0,
+      "readiness": "pending"
+    }
+  },
+  "observed_shape_of_each_timed_out_wait": {
+    "queue_us_max": 152,
+    "ledger_calls": 1,
+    "ledger_busy_returns": 0,
+    "ledger_backoff_us": 0,
+    "job_stage": "running",
+    "readiness": "pending"
+  },
+  "limits": [
+    "The shim delays one syscall. It is not a measurement of a real slow disk and gives no rate for how often storage stalls this long.",
+    "It reproduces a failure shape, not the cause of any spontaneous occurrence. Thread descheduling or another connection's SQLite writer lock can produce the same fields.",
+    "The 2026-11-12 local occurrences and the 2026-12-23 public CI occurrence remain unexplained; this run assigns them no cause.",
+    "Syncs 55 and 56 of the 0.8-1.2 s runs happened after the HTTP outcome and are not attributed to a store operation.",
+    "The standalone server shares one SQLite file between the enforcement ledger, usage history and operator tables; the in-process CI gateway has only the ledger and an in-memory usage sink. Timings are not transferable between them.",
+    "No deadline, retry, liability release or delivery rule was changed."
+  ],
+  "publication": {
+    "form": "hand-transcribed from the retained run logs and read-only SQLite joins",
+    "redactions": "request identifiers replaced with aliases; the stand-in upstream credential, paths and timestamps omitted; measurements unchanged",
+    "original_records": "proxy stderr at warn level, shim sync trace, client status line and wall time"
+  }
+}

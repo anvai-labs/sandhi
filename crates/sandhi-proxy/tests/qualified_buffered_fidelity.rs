@@ -81,6 +81,14 @@ fn state(
     database: &std::path::Path,
     sink: Arc<InMemorySink>,
 ) -> Arc<ProxyState> {
+    // Keep the proxy's accounting diagnostics: a wait timeout must name its
+    // transition and ledger stage, not only the client's 502.
+    static TRACE: std::sync::Once = std::sync::Once::new();
+    TRACE.call_once(|| {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter("sandhi_proxy=warn")
+            .try_init();
+    });
     let keys = KeyStore::new();
     keys.insert(VirtualKey {
         id: "vk_fixture".into(),

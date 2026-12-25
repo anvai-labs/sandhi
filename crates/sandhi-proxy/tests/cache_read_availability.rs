@@ -17,6 +17,14 @@ struct Fixture {
 }
 fn fixture(provider: ProviderHandle, sink: Arc<InMemorySink>) -> Fixture {
     let directory = tempfile::tempdir().unwrap();
+    // Keep the proxy's accounting diagnostics: a wait timeout must name its
+    // transition and ledger stage, not only the client's 502.
+    static TRACE: std::sync::Once = std::sync::Once::new();
+    TRACE.call_once(|| {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter("sandhi_proxy=warn")
+            .try_init();
+    });
     let database = directory.path().join("original.db");
     let ledger = ProxyLedger::durable(database.to_str().unwrap(), 1).unwrap();
     let keys = KeyStore::new();

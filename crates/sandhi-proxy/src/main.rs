@@ -277,6 +277,14 @@ async fn run(shutdown: Arc<ShutdownWatchdog>) -> i32 {
         },
         _ => startup_store_fatal("output_default"),
     };
+    // Read before any store opens: an invalid value refuses startup with nothing created.
+    let accounting_wait = match accounting_wait_from_env() {
+        Ok(wait) => wait,
+        Err(message) => {
+            eprintln!("sandhi-proxy: {message}");
+            return 2;
+        }
+    };
 
     // Scope 5 (TD-0011 P3): OTLP export of gen_ai.* spans + metrics. `init()` returns None unless
     // the `otel-otlp` feature is compiled in AND `SANDHI_OTEL_EXPORT=otlp` is set — so the default
@@ -730,12 +738,19 @@ async fn run(shutdown: Arc<ShutdownWatchdog>) -> i32 {
     }
     let state = Arc::new(state);
     {
+        if accounting_wait != DEFAULT_ACCOUNTING_WAIT {
+            eprintln!(
+                "sandhi-proxy: accounting wait {} ms (SANDHI_ACCOUNTING_WAIT_MS; default {} ms)",
+                accounting_wait.as_millis(),
+                DEFAULT_ACCOUNTING_WAIT.as_millis()
+            );
+        }
         let config = sandhi_proxy::settlement::buffered::Config::new(
             64,
-            std::time::Duration::from_secs(2),
+            accounting_wait,
             std::time::Duration::from_secs(120),
         )
-        .expect("static bounds");
+        .expect("validated accounting wait");
         if let Err(error) = sandhi_proxy::settlement::buffered::enable(&state, config) {
             eprintln!("sandhi-proxy: {error}");
             return 2;
@@ -1141,6 +1156,39 @@ fn shutdown_quiesce_from_env() -> Duration {
         Err(_) => 1000,
     };
     Duration::from_millis(millis)
+}
+
+/// Wait for one durable accounting step of a tracked request: reserve, authorize
+/// or settle. Storage that syncs in milliseconds needs the default. The
+/// terminal-settlement wait covers two commits, so it expires at about half the
+/// sync delay of the others. Embedders pass their own value to `Config::new`.
+const DEFAULT_ACCOUNTING_WAIT: Duration = Duration::from_secs(2);
+/// The bound `settlement::buffered::Config::new` accepts.
+const MAX_ACCOUNTING_WAIT: Duration = Duration::from_secs(30);
+
+fn accounting_wait_from_env() -> Result<Duration, String> {
+    accounting_wait(std::env::var_os("SANDHI_ACCOUNTING_WAIT_MS").as_deref())
+}
+
+/// An absent variable keeps the default. A supplied value must be a whole number
+/// of milliseconds written with digits only, inside the library bound; nothing is
+/// clamped. A sign is not accepted, so the value is read the same way everywhere.
+fn accounting_wait(raw: Option<&std::ffi::OsStr>) -> Result<Duration, String> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_ACCOUNTING_WAIT);
+    };
+    let supplied = raw
+        .to_str()
+        .filter(|text| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|text| text.parse::<u64>().ok())
+        .map(Duration::from_millis);
+    match supplied {
+        Some(wait) if !wait.is_zero() && wait <= MAX_ACCOUNTING_WAIT => Ok(wait),
+        _ => Err(format!(
+            "SANDHI_ACCOUNTING_WAIT_MS must be a whole number of milliseconds from 1 to {}, got {raw:?}",
+            MAX_ACCOUNTING_WAIT.as_millis()
+        )),
+    }
 }
 
 fn positive_usize_env(name: &str, default: usize) -> usize {
@@ -1755,7 +1803,81 @@ fn control_origins(addr: SocketAddr, tls: bool, http_addr: Option<SocketAddr>) -
 mod tests {
     use super::{listener_tls_entry_from_json, normalize_dsn, parse_http_bind};
 
+    use std::ffi::OsStr;
     use std::path::Path;
+    use std::time::Duration;
+
+    #[test]
+    fn accounting_wait_defaults_and_accepts_whole_milliseconds_inside_the_bound() {
+        assert_eq!(
+            super::accounting_wait(None),
+            Ok(super::DEFAULT_ACCOUNTING_WAIT)
+        );
+        assert_eq!(super::DEFAULT_ACCOUNTING_WAIT, Duration::from_secs(2));
+        for (raw, millis) in [("1", 1), ("4000", 4000), ("30000", 30000)] {
+            assert_eq!(
+                super::accounting_wait(Some(OsStr::new(raw))),
+                Ok(Duration::from_millis(millis)),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn accounting_wait_refuses_every_other_supplied_value_without_clamping() {
+        let refuse = |raw: &std::ffi::OsStr| {
+            assert_eq!(
+                super::accounting_wait(Some(raw)),
+                Err(format!(
+                    "SANDHI_ACCOUNTING_WAIT_MS must be a whole number of milliseconds from 1 to {}, got {raw:?}",
+                    super::MAX_ACCOUNTING_WAIT.as_millis()
+                ))
+            );
+        };
+        for raw in [
+            "",
+            "0",
+            "-1",
+            "30001",
+            "2s",
+            "1.5",
+            " 2000",
+            "2000 ",
+            "+2000",
+            "18446744073709551616",
+        ] {
+            refuse(OsStr::new(raw));
+        }
+        // A value that is not Unicode cannot be reported as text; it is still refused by name.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+
+            let raw: &OsStr = OsStr::from_bytes(b"\xff");
+            let message = super::accounting_wait(Some(raw)).unwrap_err();
+            assert!(
+                message.starts_with("SANDHI_ACCOUNTING_WAIT_MS must be"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_binary_s_wait_bound_is_the_one_the_library_accepts() {
+        // `Config::new` is what refuses a wait at startup; the binary's own bound
+        // must never admit a value it rejects, or the startup would panic instead.
+        let transport = Duration::from_secs(120);
+        let library = sandhi_proxy::settlement::buffered::Config::new;
+
+        assert!(library(64, super::MAX_ACCOUNTING_WAIT, transport).is_ok());
+        assert!(library(
+            64,
+            super::MAX_ACCOUNTING_WAIT + Duration::from_millis(1),
+            transport
+        )
+        .is_err());
+        assert!(library(64, Duration::ZERO, transport).is_err());
+    }
 
     #[test]
     fn usage_dsn_treats_missing_and_whitespace_only_as_unset() {
