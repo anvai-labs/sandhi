@@ -17,7 +17,7 @@ the source version. See
 [RELEASING.md](RELEASING.md). PyPI/npm use trusted publishing; crates reuse the existing token.
 A partly published release remains incomplete even when some artifacts are available.
 
-## [Unreleased]
+## [0.28.3] — Source candidate, 2026-12-25
 
 ### Added
 
