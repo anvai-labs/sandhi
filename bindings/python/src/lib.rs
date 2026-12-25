@@ -26,6 +26,7 @@ use sandhi_providers::{
     ProviderRuntime as RustProviderRuntime,
 };
 
+mod bridge;
 mod sdk;
 
 pyo3::create_exception!(
@@ -202,7 +203,7 @@ impl TypedProvider {
             wire_headers_json,
             false,
         )?;
-        pyo3_async_runtimes::tokio::future_into_py(py, call.complete())
+        bridge::future_into_py(py, call.complete())
     }
 
     #[pyo3(signature = (dialect, request_json, *, model=None, metadata_json=None, wire_headers_json=None))]
@@ -246,7 +247,7 @@ impl TypedProvider {
             .map_err(|e| PyValueError::new_err(format!("invalid ChatRequestV1: {e}")))?;
         let handle = self.handle.clone();
         let provider = self.provider.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        bridge::future_into_py(py, async move {
             let response = handle
                 .complete_with(request, call_headers)
                 .await
@@ -272,7 +273,7 @@ impl TypedProvider {
         let handle = self.handle.clone();
         let provider = self.provider.clone();
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<String, String>>(64);
-        pyo3_async_runtimes::tokio::get_runtime().spawn(async move {
+        bridge::runtime().spawn(async move {
             use futures_util::StreamExt;
             match handle.stream_with(request, call_headers).await {
                 Ok(mut stream) => {
@@ -326,7 +327,7 @@ impl TypedEventStreamIter {
 
     fn __anext__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let rx = self.rx.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        bridge::future_into_py(py, async move {
             let mut guard = rx.lock().await;
             match guard.recv().await {
                 Some(Ok(event_json)) => Ok(event_json),
@@ -920,5 +921,6 @@ fn sandhi_gateway(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<TypedProvider>()?;
     m.add_class::<TypedEventStreamIter>()?;
     m.add_class::<Gateway>()?;
+    bridge::register(m)?;
     Ok(())
 }
